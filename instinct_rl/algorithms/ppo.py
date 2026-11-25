@@ -66,6 +66,7 @@ class PPO:
         critic_learning_rates: list[float | None] | None = None,
         critic_warmup_iterations: list[int] | None = None,
         critic_value_clipping: list[bool] | None = None,
+        bootstrap_time_outs: bool = True,
         device="cpu",
         **kwargs,
     ):
@@ -74,6 +75,8 @@ class PPO:
         Args:
             auxiliary_reward_per_env_reward_coefs: list of float, the coefficients for each of the auxiliary reward.
                 The length of the list should be the same as the number of rewards from the environment (in case of multi-critic setting).
+            bootstrap_time_outs: add ``gamma * value`` to the reward of steps that ``infos["time_outs"]`` marks as
+                truncated. False treats time outs as terminal (no bootstrapping).
         """
         if kwargs:
             print("\033[43;33mWarning: PPO init got extra kwargs:", kwargs.keys(), "\033[0m")
@@ -134,6 +137,7 @@ class PPO:
         self.max_grad_norm = max_grad_norm
         self.max_grad_value = max_grad_value
         self.use_clipped_value_loss = use_clipped_value_loss
+        self.bootstrap_time_outs = bool(bootstrap_time_outs)
         self.clip_min_std = (
             torch.tensor(clip_min_std, device=self.device) if isinstance(clip_min_std, (tuple, list)) else clip_min_std
         )
@@ -218,7 +222,7 @@ class PPO:
 
         self.transition.dones = dones
         # Bootstrapping on time outs
-        if "time_outs" in infos:
+        if self.bootstrap_time_outs and "time_outs" in infos:
             self.transition.rewards += (
                 self.gamma * self.transition.values * infos["time_outs"].unsqueeze(1).to(self.device)
             )

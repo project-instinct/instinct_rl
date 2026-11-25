@@ -10,7 +10,8 @@ The storage is generic: the caller declares which tensors to keep with ``TensorS
 same class serves a dynamics-model fit (state/action/context) and anything else that needs raw
 transitions.
 
-:class:`FifoReplayBuffer` (at the end) keeps independent samples instead of steps, e.g. supervised targets.
+:class:`FifoReplayBuffer`, :class:`PartitionedReplayBuffer` and :class:`EpisodicQualityReplayBuffer` (at the end) keep
+independent samples instead of steps, e.g. supervised targets.
 
 Design notes:
 
@@ -379,6 +380,32 @@ class ReplayStorage:
         return f"{self.__class__.__name__}({self.extra_repr()})"
 
 
+def _sample_balanced(
+    filled: torch.Tensor, group: torch.Tensor, batch_size: int, generator: torch.Generator | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(partition, slot)`` indices ``(batch_size,)``: a group uniformly among the groups with stored samples, then a
+    nonempty partition of it uniformly, then one of that partition's ``filled`` slots uniformly (with replacement)."""
+    device = filled.device
+    nonempty = (filled > 0).nonzero().squeeze(-1)
+    if nonempty.numel() == 0:
+        raise RuntimeError("cannot sample an empty replay buffer")
+    groups, group_index = torch.unique(group[nonempty], return_inverse=True)
+    # (groups, partitions) table of each group's nonempty partitions, padded
+    per_group = torch.bincount(group_index, minlength=groups.numel())
+    order = torch.sort(group_index, stable=True).indices
+    start = torch.cumsum(per_group, 0) - per_group
+    table = torch.zeros(groups.numel(), int(per_group.max()), dtype=torch.long, device=device)
+    position = torch.arange(nonempty.numel(), device=device) - start[group_index[order]]
+    table[group_index[order], position] = nonempty[order]
+    uniform = torch.rand(batch_size, 3, generator=generator, device="cpu").to(device)
+    chosen_group = (uniform[:, 0] * groups.numel()).long().clamp(max=groups.numel() - 1)
+    chosen_slot = (uniform[:, 1] * per_group[chosen_group]).long().clamp(max=per_group[chosen_group] - 1)
+    chosen_partition = table[chosen_group, chosen_slot]
+    count = filled[chosen_partition]
+    chosen_sample = (uniform[:, 2] * count).long().clamp(max=count - 1)
+    return chosen_partition, chosen_sample
+
+
 class FifoReplayBuffer:
     """Flat first-in-first-out buffer of independent samples, sampled uniformly.
 
@@ -403,6 +430,8 @@ class FifoReplayBuffer:
         }
         self._cursor = 0  # next slot to write
         self._filled = 0
+        #: keys ``add`` takes besides ``specs``
+        self.extra_keys: tuple[str, ...] = ()
 
     def add(self, samples: dict[str, torch.Tensor]) -> int:
         """Append ``{name: (K, *spec.shape)}`` for every stored tensor; returns K. Of more than ``capacity``
@@ -497,6 +526,8 @@ class PartitionedReplayBuffer:
         self.specs = dict(specs)
         self.device = torch.device(device)
         self.eviction = eviction
+        #: keys ``add`` takes besides ``specs``
+        self.extra_keys: tuple[str, ...] = ("partition", "group") + (("quality",) if eviction == "quality" else ())
         shape = (self.num_partitions, self.capacity_per_partition)
         self._buffers = {
             name: torch.zeros(*shape, *spec.shape, dtype=spec.dtype, device=self.device)
@@ -514,9 +545,7 @@ class PartitionedReplayBuffer:
     def add(self, samples: dict[str, torch.Tensor]) -> int:
         """Append ``{name: (K, *spec.shape)}`` plus ``partition`` / ``group`` ``(K,)`` (and ``quality`` ``(K,)``
         when ``eviction='quality'``); returns K."""
-        expected = set(self.specs) | {"partition", "group"}
-        if self.eviction == "quality":
-            expected = expected | {"quality"}
+        expected = set(self.specs) | set(self.extra_keys)
         if set(samples) != expected:
             raise KeyError(f"samples have keys {sorted(samples)}, expected {sorted(expected)}")
         partition = samples["partition"].to(device=self.device, dtype=torch.long)
@@ -532,6 +561,9 @@ class PartitionedReplayBuffer:
             raise ValueError(f"partition ids must be in [0, {self.num_partitions})")
         if self.eviction == "quality":
             quality = samples["quality"].to(device=self.device, dtype=torch.float32)
+            values = {
+                name: samples[name].to(device=self.device, dtype=buffer.dtype) for name, buffer in self._buffers.items()
+            }
             assert self._quality is not None
             for p_val in torch.unique(partition).tolist():
                 p_mask = partition == p_val
@@ -544,10 +576,7 @@ class PartitionedReplayBuffer:
                 if keep_n < self.capacity_per_partition:
                     self._quality[p_val, keep_n:] = -float("inf")
                 for name, buffer in self._buffers.items():
-                    combined = torch.cat(
-                        [buffer[p_val, :n_old], samples[name][p_mask].to(device=self.device, dtype=buffer.dtype)],
-                        dim=0,
-                    )
+                    combined = torch.cat([buffer[p_val, :n_old], values[name][p_mask]], dim=0)
                     buffer[p_val, :keep_n] = combined[top_idx]
                 self._filled[p_val] = keep_n
                 self._group[p_val] = group[p_mask][-1]
@@ -574,24 +603,8 @@ class PartitionedReplayBuffer:
 
     def sample(self, batch_size: int, generator: torch.Generator | None = None) -> dict[str, torch.Tensor]:
         """``batch_size`` samples, balanced over groups, then partitions, then stored samples (with replacement)."""
-        nonempty = (self._filled > 0).nonzero().squeeze(-1)
-        if nonempty.numel() == 0:
-            raise RuntimeError("cannot sample an empty replay buffer")
-        groups, group_index = torch.unique(self._group[nonempty], return_inverse=True)
-        # (groups, partitions) table of each group's nonempty partitions, padded
-        per_group = torch.bincount(group_index, minlength=groups.numel())
-        order = torch.sort(group_index, stable=True).indices
-        start = torch.cumsum(per_group, 0) - per_group
-        table = torch.zeros(groups.numel(), int(per_group.max()), dtype=torch.long, device=self.device)
-        position = torch.arange(nonempty.numel(), device=self.device) - start[group_index[order]]
-        table[group_index[order], position] = nonempty[order]
-        uniform = torch.rand(batch_size, 3, generator=generator, device="cpu").to(self.device)
-        chosen_group = (uniform[:, 0] * groups.numel()).long().clamp(max=groups.numel() - 1)
-        chosen_slot = (uniform[:, 1] * per_group[chosen_group]).long().clamp(max=per_group[chosen_group] - 1)
-        chosen_partition = table[chosen_group, chosen_slot]
-        filled = self._filled[chosen_partition]
-        chosen_sample = (uniform[:, 2] * filled).long().clamp(max=filled - 1)
-        return {name: buffer[chosen_partition, chosen_sample] for name, buffer in self._buffers.items()}
+        partition, slot = _sample_balanced(self._filled, self._group, batch_size, generator)
+        return {name: buffer[partition, slot] for name, buffer in self._buffers.items()}
 
     def __len__(self) -> int:
         return int(self._filled.sum())
@@ -633,4 +646,213 @@ class PartitionedReplayBuffer:
         return (
             f"{self.__class__.__name__}(num_partitions={self.num_partitions},"
             f" capacity_per_partition={self.capacity_per_partition}, filled={len(self)}, keys={sorted(self.specs)})"
+        )
+
+
+class EpisodicQualityReplayBuffer:
+    """Whole episodes kept per partition by quality (higher is better), drawn balanced over partition groups.
+
+    For hindsight labels whose episodes are scored (ACP stage 3: the negated mechanical work of the episode): every
+    partition holds at most ``partition_capacity`` samples, made of whole episodes. ``add`` ranks the stored and the
+    incoming episodes of a partition by quality and keeps the longest prefix of that ranking that fits, so an episode
+    is never split and a stored episode never ranks below a dropped one. Ties keep the earlier episode (stored before
+    incoming, incoming in arrival order). An incoming episode longer than ``partition_capacity`` keeps its first
+    ``partition_capacity`` steps (in arrival order).
+
+    ``age_step`` (once per training iteration) lowers every stored quality by ``|q| * quality_aging_rate +
+    quality_aging_penalty``, whatever its sign, so old episodes eventually give way to new ones. ``sample`` is balanced
+    like :class:`PartitionedReplayBuffer`: a group, then a nonempty partition of it, then a stored step, uniformly.
+
+    Args:
+        num_partitions: Number of partitions (ids ``0 .. num_partitions - 1``).
+        partition_capacity: Samples kept per partition.
+        specs: ``{name: TensorSpec}`` of every stored tensor (per sample), without the keys of ``extra_keys``.
+        device: Device of the storage.
+        quality_aging_rate: Relative quality decrease per ``age_step`` (>= 0).
+        quality_aging_penalty: Absolute quality decrease per ``age_step`` (>= 0).
+
+    ``add`` takes the stored tensors plus ``partition``, ``group``, ``episode_id`` (``(K,)`` integer) and ``quality``
+    (``(K,)`` float, equal over the steps of an episode). An episode is identified by ``(partition, episode_id)``;
+    adding an episode that is already stored in its partition is an error. A partition belongs to the group of its
+    latest samples.
+    """
+
+    def __init__(
+        self,
+        num_partitions: int,
+        partition_capacity: int,
+        specs: dict[str, TensorSpec],
+        *,
+        device: str | torch.device = "cpu",
+        quality_aging_rate: float = 0.0,
+        quality_aging_penalty: float = 0.0,
+    ):
+        if num_partitions <= 0 or partition_capacity <= 0:
+            raise ValueError("num_partitions and partition_capacity must be positive")
+        if quality_aging_rate < 0.0 or quality_aging_penalty < 0.0:
+            raise ValueError("quality_aging_rate and quality_aging_penalty must be non-negative")
+        self.num_partitions = int(num_partitions)
+        self.partition_capacity = int(partition_capacity)
+        self.specs = dict(specs)
+        self.device = torch.device(device)
+        self.quality_aging_rate = float(quality_aging_rate)
+        self.quality_aging_penalty = float(quality_aging_penalty)
+        #: keys ``add`` takes besides ``specs``
+        self.extra_keys: tuple[str, ...] = ("partition", "group", "quality", "episode_id")
+        shape = (self.num_partitions, self.partition_capacity)
+        self._buffers = {
+            name: torch.zeros(*shape, *spec.shape, dtype=spec.dtype, device=self.device)
+            for name, spec in self.specs.items()
+        }
+        # slots ``[0, filled)`` of a partition are used, whole episodes in rank order
+        self._filled = torch.zeros(self.num_partitions, dtype=torch.long, device=self.device)
+        self._group = torch.full((self.num_partitions,), -1, dtype=torch.long, device=self.device)
+        self._quality = torch.zeros(shape, dtype=torch.float32, device=self.device)
+        self._episode = torch.full(shape, -1, dtype=torch.long, device=self.device)
+        # added to incoming episode_ids so resuming with a fresh env counter never collides with stored episodes
+        self._episode_id_offset: int = 0
+
+    def add(self, samples: dict[str, torch.Tensor]) -> int:
+        """Offer ``{name: (K, *spec.shape)}`` plus the ``extra_keys`` ``(K,)``; returns K (offered, not kept)."""
+        expected = set(self.specs) | set(self.extra_keys)
+        if set(samples) != expected:
+            raise KeyError(f"samples have keys {sorted(samples)}, expected {sorted(expected)}")
+        if samples["partition"].ndim != 1:
+            raise ValueError(f"'partition': got shape {tuple(samples['partition'].shape)}, expected (K,)")
+        num = samples["partition"].shape[0]
+        for name, spec in self.specs.items():
+            if tuple(samples[name].shape) != (num, *spec.shape):
+                raise ValueError(
+                    f"{name!r}: got shape {tuple(samples[name].shape)}, expected ({num}, *{tuple(spec.shape)})"
+                )
+        for name in self.extra_keys:
+            if tuple(samples[name].shape) != (num,):
+                raise ValueError(f"{name!r}: got shape {tuple(samples[name].shape)}, expected ({num},)")
+        if num == 0:
+            return 0
+        partition = samples["partition"].to(device=self.device, dtype=torch.long)
+        if bool(((partition < 0) | (partition >= self.num_partitions)).any()):
+            raise ValueError(f"partition ids must be in [0, {self.num_partitions})")
+        group = samples["group"].to(device=self.device, dtype=torch.long)
+        quality = samples["quality"].to(device=self.device, dtype=torch.float32)
+        episode = samples["episode_id"].to(device=self.device, dtype=torch.long)
+        if bool((episode < 0).any()):
+            raise ValueError("episode_id must be non-negative")
+        if self._episode_id_offset > 0:
+            episode = episode + self._episode_id_offset
+        values = {
+            name: samples[name].to(device=self.device, dtype=buffer.dtype) for name, buffer in self._buffers.items()
+        }
+        for p in torch.unique(partition).tolist():
+            rows = (partition == p).nonzero().squeeze(-1)
+            self._admit(p, {name: v[rows] for name, v in values.items()}, quality[rows], episode[rows])
+            self._group[p] = group[rows[-1]]
+        return num
+
+    def _admit(
+        self, p: int, new_values: dict[str, torch.Tensor], new_quality: torch.Tensor, new_episode: torch.Tensor
+    ) -> None:
+        """Rewrite partition ``p`` with the best ranked whole episodes, stored and new, that fit."""
+        n_old = int(self._filled[p])
+        old_episode = self._episode[p, :n_old]
+        if bool(torch.isin(new_episode, old_episode).any()):
+            repeated = torch.unique(new_episode[torch.isin(new_episode, old_episode)]).tolist()
+            raise ValueError(f"partition {p}: episodes {repeated} are already stored; episode_id must be unique")
+        episode = torch.cat([old_episode, new_episode])
+        quality = torch.cat([self._quality[p, :n_old], new_quality])
+        count = episode.numel()
+        position = torch.arange(count, device=self.device)
+        _, inverse = torch.unique(episode, return_inverse=True)
+        num_episodes = int(inverse.max()) + 1
+        first = torch.full((num_episodes,), count, dtype=torch.long, device=self.device)
+        first = first.scatter_reduce(0, inverse, position, reduce="amin")
+        episode_quality = quality[first]
+        if not torch.equal(quality, episode_quality[inverse]):
+            raise ValueError(f"partition {p}: quality must be the same for all steps of an episode")
+        # step of each sample within its episode, in arrival order (stable sort keeps the order)
+        order = torch.sort(inverse, stable=True).indices
+        length = torch.bincount(inverse, minlength=num_episodes)
+        start = torch.cumsum(length, 0) - length
+        step = torch.empty_like(position)
+        step[order] = position - start[inverse[order]]
+        length = length.clamp(max=self.partition_capacity)  # an overlong episode keeps its first steps
+        # rank: higher quality first, ties keep the earlier episode; keep the prefix that fits
+        by_first = torch.argsort(first)
+        ranked = by_first[torch.sort(episode_quality[by_first], descending=True, stable=True).indices]
+        end = torch.cumsum(length[ranked], 0)
+        fits = end <= self.partition_capacity
+        kept = ranked[fits]
+        offset = torch.full((num_episodes,), -1, dtype=torch.long, device=self.device)
+        offset[kept] = (end - length[ranked])[fits]
+        keep = (offset[inverse] >= 0) & (step < self.partition_capacity)
+        slot = offset[inverse][keep] + step[keep]
+        for name, buffer in self._buffers.items():
+            combined = torch.cat([buffer[p, :n_old], new_values[name]])
+            buffer[p, slot] = combined[keep]
+        new_filled = slot.numel()
+        self._quality[p, slot] = quality[keep]
+        self._episode[p, slot] = episode[keep]
+        if new_filled < n_old:
+            self._quality[p, new_filled:n_old] = 0.0
+            self._episode[p, new_filled:n_old] = -1
+        self._filled[p] = new_filled
+
+    def age_step(self) -> None:
+        """Lower every stored quality by ``|q| * quality_aging_rate + quality_aging_penalty`` (once per iteration)."""
+        if self.quality_aging_rate == 0.0 and self.quality_aging_penalty == 0.0:
+            return
+        valid = torch.arange(self.partition_capacity, device=self.device).unsqueeze(0) < self._filled.unsqueeze(1)
+        delta = torch.full_like(self._quality, self.quality_aging_penalty)
+        if self.quality_aging_rate > 0.0:
+            delta.add_(self._quality.abs(), alpha=self.quality_aging_rate)
+        self._quality.copy_(torch.where(valid, self._quality - delta, self._quality))
+
+    def sample(self, batch_size: int, generator: torch.Generator | None = None) -> dict[str, torch.Tensor]:
+        """``batch_size`` samples, balanced over groups, then partitions, then stored samples (with replacement)."""
+        partition, slot = _sample_balanced(self._filled, self._group, batch_size, generator)
+        return {name: buffer[partition, slot] for name, buffer in self._buffers.items()}
+
+    def __len__(self) -> int:
+        return int(self._filled.sum())
+
+    def state_dict(self) -> dict[str, torch.Tensor | int]:
+        state: dict[str, torch.Tensor | int] = {
+            "num_partitions": self.num_partitions,
+            "partition_capacity": self.partition_capacity,
+            "episode_id_offset": int(self._episode_id_offset),
+            "filled": self._filled,
+            "group": self._group,
+            "quality": self._quality,
+            "episode": self._episode,
+        }
+        for name, buffer in self._buffers.items():
+            state[f"buffer/{name}"] = buffer
+        return state
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore a :meth:`state_dict`; everything is checked before anything is written."""
+        for key, value in (("num_partitions", self.num_partitions), ("partition_capacity", self.partition_capacity)):
+            if int(state[key]) != value:
+                raise ValueError(f"replay {key} mismatch: checkpoint {state[key]}, current {value}")
+        targets = {
+            "filled": self._filled,
+            "group": self._group,
+            "quality": self._quality,
+            "episode": self._episode,
+            **{f"buffer/{name}": buffer for name, buffer in self._buffers.items()},
+        }
+        for key, target in targets.items():
+            if tuple(state[key].shape) != tuple(target.shape):
+                raise ValueError(f"replay {key!r} shape mismatch: {tuple(state[key].shape)} vs {tuple(target.shape)}")
+        for key, target in targets.items():
+            target.copy_(state[key].to(dtype=target.dtype, device=target.device))
+        saved_offset = int(state.get("episode_id_offset", 0))
+        valid = self._episode[self._episode >= 0]
+        next_id = int(valid.max().item()) + 1 if valid.numel() > 0 else 0
+        self._episode_id_offset = max(saved_offset, next_id)
+
+    def __repr__(self) -> str:
+        return (
+            f"{self.__class__.__name__}(num_partitions={self.num_partitions},"
+            f" partition_capacity={self.partition_capacity}, filled={len(self)}, keys={sorted(self.specs)})"
         )

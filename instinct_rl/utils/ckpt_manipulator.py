@@ -217,7 +217,9 @@ def add_missing_algorithm_state(source_state_dict: dict, algo_state_dict: dict):
     stage's schedules count from its own start. A checkpoint that already has every entry is returned unchanged, so
     resuming the new stage with the same option keeps its iteration.
     """
-    missing = [k for k in algo_state_dict if k not in source_state_dict]
+    # Optional metadata added in newer code on an already-existing planner checkpoint is not a new stage.
+    optional_existing = {"planner_initialized"} if "planner_state_dict" in source_state_dict else set()
+    missing = [k for k in algo_state_dict if k not in source_state_dict and k not in optional_existing]
     if not missing:
         print("\033[1;36m The checkpoint has every algorithm entry; loading it unchanged \033[0m")
         return source_state_dict

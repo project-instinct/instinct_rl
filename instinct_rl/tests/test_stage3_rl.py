@@ -13,6 +13,7 @@ Covers:
 Run with ``python -m pytest instinct_rl/tests/test_stage3_rl.py`` (CPU only).
 """
 
+import os
 from collections import OrderedDict
 
 import pytest
@@ -21,7 +22,11 @@ import torch
 from instinct_rl.algorithms import ContactPlannerPPO, PPO
 from instinct_rl.modules import ActorCritic, EmpiricalNormalization, MlpContactPlanner
 from instinct_rl.runners import OnPolicyRunner
-from instinct_rl.storage.replay_storage import PartitionedReplayBuffer, TensorSpec
+from instinct_rl.storage.replay_storage import (
+    EpisodicQualityReplayBuffer,
+    PartitionedReplayBuffer,
+    TensorSpec,
+)
 from instinct_rl.tests.fake_env import FakeContactPlannerEnv
 from instinct_rl.utils import ckpt_manipulator
 from instinct_rl.utils.utils import get_obs_slice
@@ -362,3 +367,335 @@ def test_r6_add_goal_critic_checkpoint_transition():
     stage3_resume = {**runner3.alg.state_dict(), "iter": 420, "infos": None}
     resumed = ckpt_manipulator.add_goal_critic(stage3_resume, runner3.alg.state_dict())
     assert resumed["iter"] == 420
+
+
+class FakeEpisodicStage3Env(FakeStage3Env):
+    """FakeStage3Env emitting per-episode ``episode_id`` and constant-per-episode ``quality``."""
+
+    def __init__(self, num_envs=16, episode_length=8, seed=0, emit_empty_every: int | None = None):
+        super().__init__(num_envs=num_envs, episode_length=episode_length, seed=seed)
+        self._next_ep_id = 0
+        self._step_count = 0
+        self._emit_empty_every = emit_empty_every
+
+    def step(self, actions):
+        obs, rewards_2, dones, extras = super().step(actions)
+        self._step_count += 1
+        samples = extras["planner_samples"]
+        if self._emit_empty_every is not None and self._step_count % self._emit_empty_every == 0:
+            for k, v in list(samples.items()):
+                samples[k] = v[:0]
+            samples["episode_id"] = torch.empty(0, dtype=torch.long)
+            return obs, rewards_2, dones, extras
+        n = samples["planner_obs"].shape[0]
+        half = n // 2
+        # 2 steps per episode so every partition gets multi-step whole episodes with unique episode_id
+        ep_ids = torch.empty(n, dtype=torch.long)
+        qualities = torch.empty(n, dtype=torch.float32)
+        partitions = torch.empty(n, dtype=torch.long)
+        for i in range(0, n, 2):
+            end = min(i + 2, n)
+            ep_id = self._next_ep_id
+            self._next_ep_id += 1
+            ep_ids[i:end] = ep_id
+            qualities[i:end] = -1.0 - 0.1 * (ep_id % 5)
+            partitions[i:end] = (i // 2) % 4
+        samples["partition"] = partitions
+        samples["group"] = partitions // 2
+        samples["quality"] = qualities
+        samples["episode_id"] = ep_ids
+        buf_id = torch.zeros(n, dtype=torch.long)
+        buf_id[half:] = 1
+        samples["buffer_id"] = buf_id
+        return obs, rewards_2, dones, extras
+
+
+def _episodic_stage3_overrides(partition_capacity=32, **extra):
+    return {
+        "planner_replay_num_partitions": None,
+        "planner_ref_replay_kwargs": {
+            "num_partitions": 4,
+            "partition_capacity": partition_capacity,
+            "eviction": "episodic_quality",
+            "quality_aging_rate": 0.05,
+            "quality_aging_penalty": 0.1,
+        },
+        "planner_goal_replay_kwargs": {
+            "num_partitions": 4,
+            "partition_capacity": partition_capacity,
+            "eviction": "episodic_quality",
+            "quality_aging_rate": 0.02,
+            "quality_aging_penalty": 0.05,
+        },
+        **extra,
+    }
+
+
+def test_episodic_quality_dual_replays_and_age_step_per_iteration():
+    torch.manual_seed(0)
+    env = FakeEpisodicStage3Env(num_envs=16, emit_empty_every=2)
+    # planner_ref_replay_kwargs and planner_replay_num_partitions are mutually exclusive
+    with pytest.raises(ValueError, match="exclusive"):
+        _stage3_runner(
+            env,
+            planner_replay_num_partitions=4,
+            planner_ref_replay_kwargs={"num_partitions": 4, "partition_capacity": 16, "eviction": "episodic_quality"},
+        )
+
+    runner = _stage3_runner(env, **_episodic_stage3_overrides(partition_capacity=32))
+    assert isinstance(runner.alg.planner_replay, EpisodicQualityReplayBuffer)
+    assert isinstance(runner.alg.planner_goal_replay, EpisodicQualityReplayBuffer)
+
+    obs, extras = env.get_observations()
+    extra_obs = extras["observations"]
+    obs = runner._prepare_extra_obs(extra_obs)
+    # 4 steps include empty N==0 sample steps (steps 2 and 4) and non-empty steps (1 and 3)
+    for _ in range(4):
+        obs, extra_obs, _, _, _ = runner.rollout_step(obs, extra_obs)
+    runner.alg.compute_returns(extra_obs)
+
+    ref_buf = runner.alg.planner_replay
+    goal_buf = runner.alg.planner_goal_replay
+    assert len(ref_buf) > 0 and len(goal_buf) > 0
+    ref_q_before = ref_buf._quality.clone()
+    goal_q_before = goal_buf._quality.clone()
+    ref_valid = torch.arange(ref_buf.partition_capacity).unsqueeze(0) < ref_buf._filled.unsqueeze(1)
+    goal_valid = torch.arange(goal_buf.partition_capacity).unsqueeze(0) < goal_buf._filled.unsqueeze(1)
+
+    runner.alg.update(0)
+
+    expected_ref = torch.where(ref_valid, ref_q_before - ref_q_before.abs() * 0.05 - 0.1, ref_q_before)
+    expected_goal = torch.where(goal_valid, goal_q_before - goal_q_before.abs() * 0.02 - 0.05, goal_q_before)
+    torch.testing.assert_close(ref_buf._quality, expected_ref)
+    torch.testing.assert_close(goal_buf._quality, expected_goal)
+
+
+def test_every_checkpoint_mode_saves_and_loads_both_ref_and_goal_buffers(tmp_path):
+    torch.manual_seed(0)
+    env = FakeEpisodicStage3Env(num_envs=16)
+    overrides = _episodic_stage3_overrides(partition_capacity=32, planner_replay_checkpoint="every")
+    runner = _stage3_runner(env, tmp_path, **overrides)
+    runner.log = lambda locs, *args, **kwargs: None
+    runner.learn(num_learning_iterations=2)
+
+    ckpt_path = str(tmp_path / "model_2.pt")
+    assert not os.path.exists(tmp_path / runner.alg.REPLAY_FILE)
+    saved = torch.load(ckpt_path, weights_only=True)
+    assert "planner_replay_state_dict" in saved
+    assert "planner_goal_replay_state_dict" in saved
+
+    reloaded = _stage3_runner(env, **overrides)
+    reloaded.load(ckpt_path)
+    for orig, loaded in (
+        (runner.alg.planner_replay, reloaded.alg.planner_replay),
+        (runner.alg.planner_goal_replay, reloaded.alg.planner_goal_replay),
+    ):
+        assert len(loaded) == len(orig) > 0
+        assert torch.equal(loaded._filled, orig._filled)
+        assert torch.equal(loaded._group, orig._group)
+        assert torch.equal(loaded._quality, orig._quality)
+        assert torch.equal(loaded._episode, orig._episode)
+        for name in orig._buffers:
+            assert torch.equal(loaded._buffers[name], orig._buffers[name])
+
+
+def test_load_auxiliary_gracefully_handles_stage2_to_stage3_mismatch(tmp_path, capsys):
+    torch.manual_seed(0)
+    # 1) Type mismatch: Stage-2 FIFO sidecar loaded into Stage-3 EpisodicQuality replays
+    env2 = FakeContactPlannerEnv(num_envs=16)
+    stage2_dir = tmp_path / "stage2"
+    stage2_dir.mkdir()
+    stage2_cfg = {
+        "policy": {
+            "class_name": "ActorCritic",
+            "actor_hidden_dims": [32],
+            "critic_hidden_dims": [32],
+            "activation": "elu",
+            "init_noise_std": 1.0,
+        },
+        "algorithm": {
+            "class_name": "ContactPlannerPPO",
+            "num_learning_epochs": 1,
+            "num_mini_batches": 2,
+            "planner_class_name": "MlpContactPlanner",
+            "planner_kwargs": {**PLANNER_INPUTS, **SMALL_MLP, "num_bodies": env2.NUM_BODIES},
+            "planner_batch_size": 16,
+            "planner_accumulation_steps": 2,
+            "planner_min_samples": 16,
+            "planner_replay_capacity": 64,
+            "planner_replay_checkpoint": "latest",
+        },
+        "normalizers": {"policy": {"class_name": "EmpiricalNormalization"}},
+        "num_steps_per_env": 4,
+        "save_interval": 1000,
+        "log_interval": 1000,
+    }
+    runner2 = OnPolicyRunner(env2, stage2_cfg, log_dir=str(stage2_dir), device="cpu")
+    runner2.log = lambda locs, *args, **kwargs: None
+    runner2.learn(num_learning_iterations=1)
+    assert len(runner2.alg.planner_replay) > 0
+    stage2_state = runner2.alg.state_dict()
+
+    env3 = FakeEpisodicStage3Env(num_envs=16)
+    runner3 = _stage3_runner(env3, **_episodic_stage3_overrides(partition_capacity=32, planner_replay_checkpoint="latest"))
+    capsys.readouterr()
+    runner3.alg.load_auxiliary(str(stage2_dir), stage2_state)
+    out = capsys.readouterr().out
+    assert "does not fit" in out and "'ref'" in out
+    assert isinstance(runner3.alg.planner_replay, EpisodicQualityReplayBuffer)
+    assert len(runner3.alg.planner_replay) == 0
+    assert len(runner3.alg.planner_goal_replay) == 0
+
+    # 2) Capacity mismatch on both ref and goal EpisodicQuality replays
+    stage3_dir = tmp_path / "stage3_small"
+    stage3_dir.mkdir()
+    small = _stage3_runner(
+        env3, stage3_dir, **_episodic_stage3_overrides(partition_capacity=16, planner_replay_checkpoint="latest")
+    )
+    small.log = lambda locs, *args, **kwargs: None
+    small.learn(num_learning_iterations=1)
+    small_state = small.alg.state_dict()
+
+    large = _stage3_runner(env3, **_episodic_stage3_overrides(partition_capacity=32, planner_replay_checkpoint="latest"))
+    capsys.readouterr()
+    large.alg.load_auxiliary(str(stage3_dir), small_state)
+    out2 = capsys.readouterr().out
+    assert "'ref'" in out2 and "'goal'" in out2 and "does not fit" in out2
+    assert len(large.alg.planner_replay) == 0 and large.alg.planner_replay.partition_capacity == 32
+    assert len(large.alg.planner_goal_replay) == 0 and large.alg.planner_goal_replay.partition_capacity == 32
+
+
+def test_episodic_quality_replay_resume_avoids_episode_id_collision_with_fresh_env(tmp_path):
+    torch.manual_seed(0)
+    # Run 1: populate and save checkpoint + sidecar with episode IDs starting from 0
+    env1 = FakeEpisodicStage3Env(num_envs=16)
+    overrides = _episodic_stage3_overrides(partition_capacity=32, planner_replay_checkpoint="latest")
+    runner1 = _stage3_runner(env1, tmp_path, **overrides)
+    runner1.log = lambda locs, *args, **kwargs: None
+    runner1.learn(num_learning_iterations=2)
+    ckpt_path = str(tmp_path / "model_2.pt")
+    assert len(runner1.alg.planner_replay) > 0 and len(runner1.alg.planner_goal_replay) > 0
+
+    # Run 2: brand new env whose episode_id counter restarts at 0!
+    env2 = FakeEpisodicStage3Env(num_envs=16)
+    assert env2._next_ep_id == 0
+    runner2 = _stage3_runner(env2, tmp_path, **overrides)
+    runner2.log = lambda locs, *args, **kwargs: None
+    runner2.load(ckpt_path)
+    assert runner2.alg.planner_replay._episode_id_offset > 0
+    assert runner2.alg.planner_goal_replay._episode_id_offset > 0
+    # Stepping and training with fresh episode IDs starting at 0 must NOT collide
+    runner2.learn(num_learning_iterations=2)
+
+    # Duplicate episode_id within the SAME resumed run must still raise ValueError
+    ref_buf = runner2.alg.planner_replay
+    obs_dim = ref_buf.specs["planner_obs"].shape[0]
+    nb = ref_buf.specs["target_pos"].shape[0]
+    sample = {
+        "planner_obs": torch.zeros(2, obs_dim),
+        "target_pos": torch.zeros(2, nb, 3),
+        "target_valid": torch.ones(2, nb, dtype=torch.bool),
+        "partition": torch.tensor([0, 0], dtype=torch.long),
+        "group": torch.tensor([0, 0], dtype=torch.long),
+        "quality": torch.tensor([100.0, 100.0], dtype=torch.float32),
+        "episode_id": torch.tensor([9999, 9999], dtype=torch.long),
+    }
+    ref_buf.add(sample)
+    with pytest.raises(ValueError, match="already stored"):
+        ref_buf.add(sample)
+
+
+def test_cpu_replay_accepts_cuda_samples_for_quality_and_episodic_quality():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    specs = {"x": TensorSpec((2,), torch.float32)}
+    cuda = torch.device("cuda")
+
+    # Legacy PartitionedReplayBuffer(eviction="quality") on CPU fed with CUDA samples
+    pbuf = PartitionedReplayBuffer(num_partitions=2, capacity_per_partition=2, specs=specs, device="cpu", eviction="quality")
+    pbuf.add(
+        {
+            "x": torch.tensor([[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]], device=cuda),
+            "partition": torch.tensor([0, 0, 0], device=cuda),
+            "group": torch.tensor([0, 0, 0], device=cuda),
+            "quality": torch.tensor([-3.0, -1.0, -2.0], device=cuda),
+        }
+    )
+    assert len(pbuf) == 2 and pbuf._buffers["x"].device.type == "cpu"
+    assert set(pbuf._buffers["x"][0, :, 0].tolist()) == {2.0, 3.0}
+
+    # EpisodicQualityReplayBuffer on CPU fed with CUDA samples
+    ebuf = EpisodicQualityReplayBuffer(num_partitions=2, partition_capacity=4, specs=specs, device="cpu")
+    ebuf.add(
+        {
+            "x": torch.tensor([[1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]], device=cuda),
+            "partition": torch.tensor([0, 0, 1, 1], device=cuda),
+            "group": torch.tensor([0, 0, 1, 1], device=cuda),
+            "quality": torch.tensor([-2.0, -2.0, -1.0, -1.0], device=cuda),
+            "episode_id": torch.tensor([0, 0, 1, 1], device=cuda),
+        }
+    )
+    assert len(ebuf) == 4 and ebuf._buffers["x"].device.type == "cpu"
+
+
+def test_every_checkpoint_mode_gracefully_handles_stage2_to_stage3_mismatch(tmp_path, capsys):
+    torch.manual_seed(0)
+    # Stage-2 checkpoint saved in "every" mode (FIFO replay embedded in state_dict)
+    env2 = FakeContactPlannerEnv(num_envs=16)
+    stage2_cfg = {
+        "policy": {
+            "class_name": "ActorCritic",
+            "actor_hidden_dims": [32],
+            "critic_hidden_dims": [32],
+            "activation": "elu",
+            "init_noise_std": 1.0,
+        },
+        "algorithm": {
+            "class_name": "ContactPlannerPPO",
+            "num_learning_epochs": 1,
+            "num_mini_batches": 2,
+            "planner_class_name": "MlpContactPlanner",
+            "planner_kwargs": {**PLANNER_INPUTS, **SMALL_MLP, "num_bodies": env2.NUM_BODIES},
+            "planner_batch_size": 16,
+            "planner_accumulation_steps": 2,
+            "planner_min_samples": 16,
+            "planner_replay_capacity": 64,
+            "planner_replay_checkpoint": "every",
+        },
+        "normalizers": {"policy": {"class_name": "EmpiricalNormalization"}},
+        "num_steps_per_env": 4,
+        "save_interval": 1000,
+        "log_interval": 1000,
+    }
+    runner2 = OnPolicyRunner(env2, stage2_cfg, log_dir=str(tmp_path / "s2"), device="cpu")
+    runner2.log = lambda locs, *args, **kwargs: None
+    runner2.learn(num_learning_iterations=1)
+    stage2_ckpt = {**runner2.alg.state_dict(), "iter": 100, "infos": None}
+    assert "planner_replay_state_dict" in stage2_ckpt
+
+    # Transition Stage-2 "every" checkpoint -> Stage-3 "every" EpisodicQualityReplayBuffer
+    env3 = FakeEpisodicStage3Env(num_envs=16)
+    runner3 = _stage3_runner(env3, **_episodic_stage3_overrides(partition_capacity=32, planner_replay_checkpoint="every"))
+    manipulated = ckpt_manipulator.add_goal_critic(stage2_ckpt, runner3.alg.state_dict())
+    capsys.readouterr()
+    runner3.alg.load_state_dict(manipulated)
+    out = capsys.readouterr().out
+    assert "does not fit" in out and "'ref'" in out
+    assert isinstance(runner3.alg.planner_replay, EpisodicQualityReplayBuffer)
+    assert len(runner3.alg.planner_replay) == 0 and len(runner3.alg.planner_goal_replay) == 0
+
+    # Capacity mismatch on BOTH ref and goal in "every" mode
+    small = _stage3_runner(
+        env3, tmp_path / "s3_small", **_episodic_stage3_overrides(partition_capacity=16, planner_replay_checkpoint="every")
+    )
+    small.log = lambda locs, *args, **kwargs: None
+    small.learn(num_learning_iterations=1)
+    small_state = small.alg.state_dict()
+
+    large = _stage3_runner(env3, **_episodic_stage3_overrides(partition_capacity=32, planner_replay_checkpoint="every"))
+    capsys.readouterr()
+    large.alg.load_state_dict(small_state)
+    out2 = capsys.readouterr().out
+    assert "'ref'" in out2 and "'goal'" in out2 and "does not fit" in out2
+    assert len(large.alg.planner_replay) == 0 and large.alg.planner_replay.partition_capacity == 32
+    assert len(large.alg.planner_goal_replay) == 0 and large.alg.planner_goal_replay.partition_capacity == 32

@@ -34,13 +34,24 @@ import instinct_rl.modules as instinct_modules
 from instinct_rl.algorithms.ppo import PPO
 from instinct_rl.modules.contact_planner import ContactPlanner
 from instinct_rl.modules.normalizer import EmpiricalNormalization
-from instinct_rl.storage.replay_storage import FifoReplayBuffer, PartitionedReplayBuffer, TensorSpec
+from instinct_rl.storage.replay_storage import (
+    EpisodicQualityReplayBuffer,
+    FifoReplayBuffer,
+    PartitionedReplayBuffer,
+    TensorSpec,
+)
 from instinct_rl.utils.utils import get_subobs_indexing_by_components, get_subobs_size
 
 #: Keys of the samples the environment sends (cross-repo contract, see the ACP reproduction plan, Sec. 8).
 PLANNER_SAMPLE_KEYS = ("planner_obs", "target_pos", "target_valid")
 #: With a partitioned replay the samples also carry their partition and group ids.
 PARTITIONED_SAMPLE_KEYS = PLANNER_SAMPLE_KEYS + ("partition", "group")
+#: ``buffer_id`` of a sample -> the replay it goes to (with a goal replay).
+REPLAY_OF_BUFFER_ID = {0: "ref", 1: "goal"}
+#: Prefix of each replay's logged statistics.
+REPLAY_STAT_PREFIX = {"ref": "planner", "goal": "planner_goal"}
+
+ReplayBuffer = FifoReplayBuffer | PartitionedReplayBuffer | EpisodicQualityReplayBuffer
 
 
 class PlannerAlgoMixin:
@@ -62,6 +73,9 @@ class PlannerAlgoMixin:
         planner_optimizer_kwargs: Its arguments (default ``{"lr": 1e-4}``).
         planner_max_grad_norm: Gradient-norm clip of the planner; None for none.
         planner_num_updates: Optimizer steps per iteration (after the base algorithm's update).
+        planner_warmup_iterations: The planner does not train before this training iteration (the replay fills).
+        planner_init_updates: If > 0, the first iteration the planner trains takes this many optimizer steps instead
+            of ``planner_num_updates`` (once per run; checkpointed, so resuming does not repeat it).
         planner_batch_size: Replay samples per optimizer step.
         planner_accumulation_steps: Sub-batches the batch is split into, gradients accumulated over them.
         planner_min_samples: Replay size from which the planner trains (on every rank).
@@ -70,6 +84,14 @@ class PlannerAlgoMixin:
             partitions of ``planner_replay_partition_capacity`` samples, sampled balanced over the partition groups;
             the env's samples then carry ``partition`` and ``group`` ids.
         planner_replay_partition_capacity: Samples per partition of the partitioned replay.
+        planner_ref_replay_kwargs: None: the reference replay follows ``planner_replay_capacity`` /
+            ``planner_replay_num_partitions``. Else the constructor arguments of the reference replay, besides
+            ``specs`` / ``device``, plus ``eviction``: ``"episodic_quality"`` for an
+            :class:`EpisodicQualityReplayBuffer`, ``"fifo"`` (default) or ``"quality"`` for a
+            :class:`PartitionedReplayBuffer`. Exclusive with ``planner_replay_num_partitions``.
+        planner_goal_replay_kwargs: None: no goal replay. Else a second replay, built like
+            ``planner_ref_replay_kwargs`` (default ``eviction="quality"``); the env's samples then carry
+            ``buffer_id`` (0 = reference, 1 = goal) and the keys the two replays need.
         planner_replay_device: Device of the replay buffer; None = the algorithm's device.
         planner_replay_checkpoint: ``"latest"``: the replay is written to ``planner_replay_latest.pt`` beside the
             checkpoints, overwritten at every save, and restored when it belongs to the loaded checkpoint;
@@ -94,12 +116,15 @@ class PlannerAlgoMixin:
         planner_optimizer_kwargs: dict | None = None,
         planner_max_grad_norm: float | None = None,
         planner_num_updates: int = 10,
+        planner_warmup_iterations: int = 0,
+        planner_init_updates: int = 0,
         planner_batch_size: int = 4096,
         planner_accumulation_steps: int = 8,
         planner_min_samples: int = 1000,
         planner_replay_capacity: int = 100_000,
         planner_replay_num_partitions: int | None = None,
         planner_replay_partition_capacity: int = 2000,
+        planner_ref_replay_kwargs: dict | None = None,
         planner_goal_replay_kwargs: dict | None = None,
         planner_critic_targets: list[tuple[str, Sequence[str]]] | None = None,
         planner_replay_device: str | None = None,
@@ -115,6 +140,10 @@ class PlannerAlgoMixin:
         super().__init__(*args, **kwargs)
         if planner_batch_size % planner_accumulation_steps != 0:
             raise ValueError("planner_batch_size must be divisible by planner_accumulation_steps")
+        if planner_ref_replay_kwargs is not None and planner_replay_num_partitions is not None:
+            raise ValueError("planner_ref_replay_kwargs and planner_replay_num_partitions are exclusive")
+        if planner_warmup_iterations < 0 or planner_init_updates < 0:
+            raise ValueError("planner_warmup_iterations and planner_init_updates must be non-negative")
         if planner_replay_checkpoint not in ("latest", "every", "none"):
             raise ValueError(
                 f"planner_replay_checkpoint must be 'latest', 'every' or 'none', got {planner_replay_checkpoint!r}"
@@ -132,25 +161,43 @@ class PlannerAlgoMixin:
         self.planner_optimizer_kwargs = dict(planner_optimizer_kwargs or {"lr": 1e-4})
         self.planner_max_grad_norm = planner_max_grad_norm
         self.planner_num_updates = int(planner_num_updates)
+        self.planner_warmup_iterations = int(planner_warmup_iterations)
+        self.planner_init_updates = int(planner_init_updates)
         self.planner_batch_size = int(planner_batch_size)
         self.planner_accumulation_steps = int(planner_accumulation_steps)
         self.planner_min_samples = int(planner_min_samples)
         self.planner_replay_capacity = int(planner_replay_capacity)
         self.planner_replay_num_partitions = planner_replay_num_partitions
         self.planner_replay_partition_capacity = int(planner_replay_partition_capacity)
-        self.planner_goal_replay_kwargs = dict(planner_goal_replay_kwargs) if planner_goal_replay_kwargs else None
+        self.planner_ref_replay_kwargs = (
+            dict(planner_ref_replay_kwargs) if planner_ref_replay_kwargs is not None else None
+        )
+        self.planner_goal_replay_kwargs = (
+            dict(planner_goal_replay_kwargs) if planner_goal_replay_kwargs is not None else None
+        )
         self.planner_critic_targets = list(planner_critic_targets) if planner_critic_targets else []
         self.planner_replay_device = planner_replay_device if planner_replay_device is not None else self.device
         self.planner_replay_checkpoint = planner_replay_checkpoint
         self.policy_normalizer: EmpiricalNormalization | None = None
         self._group_normalizers: dict[str, EmpiricalNormalization] = {}
         self._critic_target_indices: dict[str, torch.Tensor] = {}
-        self.planner_goal_replay: PartitionedReplayBuffer | None = None
+        # "ref" and, with planner_goal_replay_kwargs, "goal"; built in init_storage
+        self._planner_replays: dict[str, ReplayBuffer] = {}
+        self._planner_replay_specs: dict[str, TensorSpec] = {}
         self._policy_feedback: dict[str, torch.Tensor] | None = None
-        self._planner_samples_this_iteration = 0
-        self._planner_goal_samples_this_iteration = 0
+        self._planner_samples_this_iteration: dict[str, int] = defaultdict(int)
         # samples ever added; pairs a checkpoint with its replay sidecar
         self._planner_samples_total = 0
+        # whether the planner_init_updates burst has run
+        self._planner_initialized = False
+
+    @property
+    def planner_replay(self) -> ReplayBuffer:
+        return self._planner_replays["ref"]
+
+    @property
+    def planner_goal_replay(self) -> ReplayBuffer | None:
+        return self._planner_replays.get("goal")
 
     def set_normalizers(self, normalizers: dict[str, nn.Module]) -> None:
         """Runner hook: the policy normalizer scales the planner's targets like the env's."""
@@ -200,28 +247,13 @@ class PlannerAlgoMixin:
             self.planner.parameters(), **self.planner_optimizer_kwargs
         )
         num_bodies = self.planner.num_bodies
-        specs = {
+        self._planner_replay_specs = {
             "planner_obs": TensorSpec((int(get_subobs_size(obs_format[self.planner_obs_group])),)),
             "target_pos": TensorSpec((num_bodies, 3)),
             "target_valid": TensorSpec((num_bodies,), torch.bool),
         }
-        if self.planner_replay_num_partitions is None:
-            self.planner_replay = FifoReplayBuffer(
-                self.planner_replay_capacity, specs, device=self.planner_replay_device
-            )
-        else:
-            self.planner_replay = PartitionedReplayBuffer(
-                self.planner_replay_num_partitions,
-                self.planner_replay_partition_capacity,
-                specs,
-                device=self.planner_replay_device,
-            )
-        if self.planner_goal_replay_kwargs is not None:
-            goal_kwargs = dict(self.planner_goal_replay_kwargs)
-            goal_kwargs.setdefault("eviction", "quality")
-            self.planner_goal_replay = PartitionedReplayBuffer(
-                specs=specs, device=self.planner_replay_device, **goal_kwargs
-            )
+        names = ("ref", "goal") if self.planner_goal_replay_kwargs is not None else ("ref",)
+        self._planner_replays = {name: self._make_replay(name) for name in names}
         self._critic_target_indices = {}
         for group_name, components in self.planner_critic_targets:
             idx = get_subobs_indexing_by_components(obs_format[group_name], list(components)).to(self.device)
@@ -231,6 +263,21 @@ class PlannerAlgoMixin:
                     f" expected {self.planner.output_size}"
                 )
             self._critic_target_indices[group_name] = idx
+
+    def _make_replay(self, name: str) -> ReplayBuffer:
+        """A fresh, empty ``"ref"`` or ``"goal"`` replay as configured."""
+        specs, device = self._planner_replay_specs, self.planner_replay_device
+        if name == "ref" and self.planner_ref_replay_kwargs is None:
+            if self.planner_replay_num_partitions is None:
+                return FifoReplayBuffer(self.planner_replay_capacity, specs, device=device)
+            return PartitionedReplayBuffer(
+                self.planner_replay_num_partitions, self.planner_replay_partition_capacity, specs, device=device
+            )
+        kwargs = dict(self.planner_ref_replay_kwargs if name == "ref" else self.planner_goal_replay_kwargs)
+        eviction = kwargs.pop("eviction", "fifo" if name == "ref" else "quality")
+        if eviction == "episodic_quality":
+            return EpisodicQualityReplayBuffer(specs=specs, device=device, **kwargs)
+        return PartitionedReplayBuffer(specs=specs, device=device, eviction=eviction, **kwargs)
 
     def _inject_critic_targets(
         self, extra_obs: dict[str, torch.Tensor], positions: torch.Tensor
@@ -298,36 +345,26 @@ class PlannerAlgoMixin:
 
     def process_env_step(self, rewards, dones, infos, next_obs, next_extra_obs):
         samples = infos.pop(self.planner_samples_key)
-        if self.planner_goal_replay is not None and "buffer_id" in samples:
-            buf_id = samples["buffer_id"]
-            ref_mask = buf_id == 0
-            goal_mask = buf_id == 1
-            ref_keys = PLANNER_SAMPLE_KEYS if self.planner_replay_num_partitions is None else PARTITIONED_SAMPLE_KEYS
-            added_ref = (
-                self.planner_replay.add({k: samples[k][ref_mask] for k in ref_keys}) if bool(ref_mask.any()) else 0
-            )
-            goal_keys = PARTITIONED_SAMPLE_KEYS + (
-                ("quality",) if self.planner_goal_replay.eviction == "quality" else ()
-            )
-            added_goal = (
-                self.planner_goal_replay.add({k: samples[k][goal_mask] for k in goal_keys})
-                if bool(goal_mask.any())
-                else 0
-            )
-            self._planner_samples_this_iteration += added_ref
-            self._planner_goal_samples_this_iteration += added_goal
-            self._planner_samples_total += added_ref + added_goal
+        if "goal" in self._planner_replays and "buffer_id" in samples:
+            buffer_id = samples["buffer_id"]
+            if buffer_id.shape[0] == 0:
+                routed = {name: None for name in self._planner_replays}
+            else:
+                routed = {name: buffer_id == i for i, name in REPLAY_OF_BUFFER_ID.items()}
+                if not bool(torch.stack(list(routed.values())).any(0).all()):
+                    raise ValueError(f"buffer_id must be in {sorted(REPLAY_OF_BUFFER_ID)}")
         else:
-            keys = PLANNER_SAMPLE_KEYS if self.planner_replay_num_partitions is None else PARTITIONED_SAMPLE_KEYS
-            added = self.planner_replay.add({k: samples[k] for k in keys})
-            self._planner_samples_this_iteration += added
+            routed = {"ref": None}  # every sample goes to the reference replay
+        for name, mask in routed.items():
+            replay = self._planner_replays[name]
+            keys = PLANNER_SAMPLE_KEYS + replay.extra_keys
+            added = replay.add({k: samples[k] if mask is None else samples[k][mask] for k in keys})
+            self._planner_samples_this_iteration[name] += added
             self._planner_samples_total += added
         super().process_env_step(rewards, dones, infos, next_obs, next_extra_obs)
 
     def _planner_ready(self) -> bool:
-        total = len(self.planner_replay) + (
-            len(self.planner_goal_replay) if self.planner_goal_replay is not None else 0
-        )
+        total = sum(len(replay) for replay in self._planner_replays.values())
         size = torch.tensor(total, device=self.device)
         if dist.is_initialized():
             dist.all_reduce(size, op=dist.ReduceOp.MIN)
@@ -349,20 +386,27 @@ class PlannerAlgoMixin:
 
     def update(self, *args, **kwargs):
         mean_losses, average_stats = super().update(*args, **kwargs)
-        average_stats["planner_replay_size"] = torch.tensor(float(len(self.planner_replay)))
-        average_stats["planner_samples_added"] = torch.tensor(float(self._planner_samples_this_iteration))
-        self._planner_samples_this_iteration = 0
-        if self.planner_goal_replay is not None:
-            average_stats["planner_goal_replay_size"] = torch.tensor(float(len(self.planner_goal_replay)))
-            average_stats["planner_goal_samples_added"] = torch.tensor(float(self._planner_goal_samples_this_iteration))
-            self._planner_goal_samples_this_iteration = 0
-        if not self._planner_ready():
+        for name, replay in self._planner_replays.items():
+            prefix = REPLAY_STAT_PREFIX[name]
+            average_stats[f"{prefix}_replay_size"] = torch.tensor(float(len(replay)))
+            average_stats[f"{prefix}_samples_added"] = torch.tensor(float(self._planner_samples_this_iteration[name]))
+            if hasattr(replay, "age_step"):
+                replay.age_step()
+        self._planner_samples_this_iteration.clear()
+        if self.current_learning_iteration < self.planner_warmup_iterations or not self._planner_ready():
+            return mean_losses, average_stats
+        if self.planner_init_updates > 0 and not self._planner_initialized:
+            num_updates = self.planner_init_updates
+            self._planner_initialized = True
+        else:
+            num_updates = self.planner_num_updates
+        if num_updates == 0:
             return mean_losses, average_stats
 
         self.planner.train()
         sums = defaultdict(float)
         sub_batch = self.planner_batch_size // self.planner_accumulation_steps
-        for _ in range(self.planner_num_updates):
+        for _ in range(num_updates):
             batch = self._sample_planner_batch(self.planner_batch_size)
             batch = {k: v.to(self.device) for k, v in batch.items()}
             self.planner_optimizer.zero_grad()
@@ -373,11 +417,11 @@ class PlannerAlgoMixin:
                 for k, v in {**losses, **stats}.items():
                     sums[k] += v.detach() / self.planner_accumulation_steps
             self._planner_gradient_step(sums)
-        if self.planner.context_normalizer is not None and dist.is_initialized():
-            self.planner.context_normalizer.sync_across_processes()
+            if self.planner.context_normalizer is not None and dist.is_initialized():
+                self.planner.context_normalizer.sync_across_processes()
         for k, v in sums.items():
             target = average_stats if k in ("top1_error", "occupancy_accuracy", "grad_norm") else mean_losses
-            target[f"planner_{k}"] = v / self.planner_num_updates
+            target[f"planner_{k}"] = v / num_updates
         return mean_losses, average_stats
 
     def _planner_gradient_step(self, sums: dict) -> None:
@@ -405,9 +449,26 @@ class PlannerAlgoMixin:
         state_dict["planner_state_dict"] = self.planner.state_dict()
         state_dict["planner_optimizer_state_dict"] = self.planner_optimizer.state_dict()
         state_dict["planner_replay_samples_total"] = self._planner_samples_total
+        # only written when used, so checkpoints of the default options keep their entries
+        # (ckpt_manipulator.add_missing_algorithm_state treats a new entry as a new stage)
+        if self.planner_init_updates > 0:
+            state_dict["planner_initialized"] = self._planner_initialized
         if self.planner_replay_checkpoint == "every":
             state_dict["planner_replay_state_dict"] = self.planner_replay.state_dict()
+            if self.planner_goal_replay is not None:
+                state_dict["planner_goal_replay_state_dict"] = self.planner_goal_replay.state_dict()
         return state_dict
+
+    def _load_replays_tolerant(self, container: dict, keys: Sequence[tuple[str, str]], source: str) -> None:
+        """Restore named replays from ``container``; type/capacity mismatches warn and leave the buffer empty."""
+        for name, key in keys:
+            if name not in self._planner_replays or key not in container:
+                continue
+            try:
+                self._planner_replays[name].load_state_dict(container[key])
+            except (ValueError, KeyError) as error:
+                print(f"[PlannerAlgoMixin] {source}: the {name!r} replay does not fit ({error}); starting it empty")
+                self._planner_replays[name] = self._make_replay(name)  # a failed load may have written part of it
 
     def load_state_dict(self, state_dict):
         missing = [k for k in ("planner_state_dict", "planner_optimizer_state_dict") if k not in state_dict]
@@ -420,8 +481,14 @@ class PlannerAlgoMixin:
         self.planner.load_state_dict(state_dict["planner_state_dict"])
         self.planner_optimizer.load_state_dict(state_dict["planner_optimizer_state_dict"])
         self._planner_samples_total = int(state_dict.get("planner_replay_samples_total", 0))
-        if "planner_replay_state_dict" in state_dict:
-            self.planner_replay.load_state_dict(state_dict["planner_replay_state_dict"])
+        # any checkpoint with planner_state_dict already had a trained planner unless explicitly marked False
+        # (e.g. a Stage-1 -> Stage-2 transition via add_missing_algorithm_state or a pre-warmup checkpoint)
+        self._planner_initialized = bool(state_dict.get("planner_initialized", True))
+        self._load_replays_tolerant(
+            state_dict,
+            (("ref", "planner_replay_state_dict"), ("goal", "planner_goal_replay_state_dict")),
+            source="checkpoint",
+        )
 
     def save_auxiliary(self, directory: str) -> None:
         """Runner hook after each checkpoint: write the replay to ``planner_replay_latest.pt`` (``"latest"`` mode),
@@ -438,7 +505,10 @@ class PlannerAlgoMixin:
         os.replace(path + ".tmp", path)
 
     def load_auxiliary(self, directory: str, state: dict) -> None:
-        """Runner hook after loading: restore the replay sidecar if it was written with this checkpoint."""
+        """Runner hook after loading: restore the replay sidecar if it was written with this checkpoint.
+
+        A replay the sidecar does not fit (e.g. a stage-2 sidecar for a stage-3 replay of another type or capacity)
+        starts empty, with a warning."""
         if hasattr(super(), "load_auxiliary"):
             super().load_auxiliary(directory, state)  # type: ignore
         path = os.path.join(directory, self.REPLAY_FILE)
@@ -448,9 +518,11 @@ class PlannerAlgoMixin:
         if int(saved["samples_total"]) != int(state.get("planner_replay_samples_total", -1)):
             print(f"[PlannerAlgoMixin] {path} does not belong to the loaded checkpoint; starting with an empty replay")
             return
-        self.planner_replay.load_state_dict(saved["replay_state_dict"])
-        if self.planner_goal_replay is not None and "goal_replay_state_dict" in saved:
-            self.planner_goal_replay.load_state_dict(saved["goal_replay_state_dict"])
+        self._load_replays_tolerant(
+            saved,
+            (("ref", "replay_state_dict"), ("goal", "goal_replay_state_dict")),
+            source=path,
+        )
 
     def export_as_onnx(self, obs: torch.Tensor, extra_obs: dict[str, torch.Tensor], export_dir: str) -> None:
         """Runner hook: the actor files as usual, plus ``planner.onnx`` (input: the flat planner observation)."""

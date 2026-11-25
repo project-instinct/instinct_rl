@@ -20,7 +20,12 @@ from instinct_rl.modules import (
     MlpContactPlanner,
 )
 from instinct_rl.runners import OnPolicyRunner
-from instinct_rl.storage.replay_storage import FifoReplayBuffer, PartitionedReplayBuffer, TensorSpec
+from instinct_rl.storage.replay_storage import (
+    EpisodicQualityReplayBuffer,
+    FifoReplayBuffer,
+    PartitionedReplayBuffer,
+    TensorSpec,
+)
 from instinct_rl.tests.fake_env import FakeContactPlannerEnv
 from instinct_rl.utils import ckpt_manipulator
 from instinct_rl.utils.utils import get_obs_slice
@@ -294,6 +299,151 @@ def test_partitioned_replay_samples_groups_then_partitions_evenly():
     assert torch.allclose(share, torch.tensor([0.25, 0.25, 0.5]), atol=0.02)
 
 
+def _episodic_samples(values, partition, group, quality, episode_id):
+    values = torch.as_tensor(values, dtype=torch.float)
+    n = len(values)
+    return {
+        "x": values[:, None].expand(-1, 2).clone(),
+        "flag": (values[:, None] > 0).expand(-1, 3).clone(),
+        "partition": torch.as_tensor(partition, dtype=torch.long),
+        "group": torch.as_tensor(group, dtype=torch.long),
+        "quality": torch.as_tensor(quality, dtype=torch.float32),
+        "episode_id": torch.as_tensor(episode_id, dtype=torch.long),
+    }
+
+
+def test_episodic_quality_replay_whole_episode_eviction_and_edge_cases():
+    replay = EpisodicQualityReplayBuffer(3, 6, _specs())
+    # N == 0 fast return without mutating state
+    assert replay.add(_episodic_samples([], [], [], [], [])) == 0
+    assert len(replay) == 0
+    # missing required keys fail loudly (both N == 0 and N > 0)
+    with pytest.raises(KeyError):
+        empty = _episodic_samples([], [], [], [], [])
+        empty.pop("episode_id")
+        replay.add(empty)
+    with pytest.raises(KeyError):
+        missing_q = _episodic_samples([1.0], [0], [0], [-1.0], [1])
+        missing_q.pop("quality")
+        replay.add(missing_q)
+
+    # fill partition 0 with two whole episodes of length 3: ep 1 (q=-2.0) and ep 2 (q=-1.0)
+    replay.add(_episodic_samples([10, 11, 12, 20, 21, 22], [0] * 6, [0] * 6, [-2.0] * 3 + [-1.0] * 3, [1] * 3 + [2] * 3))
+    assert len(replay) == 6 and replay._filled.tolist() == [6, 0, 0]
+    assert set(replay._episode[0, :6].tolist()) == {1, 2}
+
+    # tied quality with ep 1 (-2.0): never splits episodes; stored ep 1 stays whole, incoming ep 3 is dropped whole
+    replay.add(_episodic_samples([30, 31, 32], [0] * 3, [0] * 3, [-2.0] * 3, [3] * 3))
+    assert replay._filled[0].item() == 6
+    assert sorted(replay._episode[0, :6].tolist()) == [1, 1, 1, 2, 2, 2]
+
+    # higher-quality ep 4 (-0.5, len 3) evicts lowest-quality whole ep 1 (-2.0)
+    replay.add(_episodic_samples([40, 41, 42], [0] * 3, [0] * 3, [-0.5] * 3, [4] * 3))
+    assert replay._filled[0].item() == 6
+    assert sorted(replay._episode[0, :6].tolist()) == [2, 2, 2, 4, 4, 4]
+
+    # higher-quality ep 5 (0.0, len 4) evicts BOTH ep 4 and ep 2 because 4 + 3 > 6 (no splitting!);
+    # vacated slots 4..5 are cleaned to quality=0.0, episode=-1
+    replay.add(_episodic_samples([50, 51, 52, 53], [0] * 4, [0] * 4, [0.0] * 4, [5] * 4))
+    assert replay._filled[0].item() == 4
+    assert replay._episode[0, :4].tolist() == [5, 5, 5, 5]
+    assert replay._episode[0, 4:].tolist() == [-1, -1]
+    assert replay._quality[0, 4:].tolist() == [0.0, 0.0]
+    assert replay._buffers["x"][0, :4, 0].tolist() == [50.0, 51.0, 52.0, 53.0]
+
+    # single episode exceeding partition_capacity keeps its first partition_capacity steps in arrival order
+    replay.add(_episodic_samples(list(range(100, 109)), [0] * 9, [0] * 9, [10.0] * 9, [6] * 9))
+    assert replay._filled[0].item() == 6
+    assert replay._episode[0, :6].tolist() == [6] * 6
+    assert replay._buffers["x"][0, :6, 0].tolist() == [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+
+    # lower-quality overlong episode does not displace ep 6
+    replay.add(_episodic_samples(list(range(200, 209)), [0] * 9, [0] * 9, [5.0] * 9, [7] * 9))
+    assert replay._episode[0, :6].tolist() == [6] * 6
+
+    # duplicate episode_id in same partition fails loudly; inconsistent quality within an episode fails loudly
+    with pytest.raises(ValueError, match="already stored"):
+        replay.add(_episodic_samples([1.0], [0], [0], [20.0], [6]))
+    with pytest.raises(ValueError, match="same for all steps"):
+        replay.add(_episodic_samples([1.0, 2.0], [1, 1], [0, 0], [-1.0, -2.0], [10, 10]))
+
+
+def test_episodic_quality_replay_sign_safe_aging_evicts_old_negative_quality_episodes():
+    replay = EpisodicQualityReplayBuffer(2, 6, _specs(), quality_aging_rate=0.1, quality_aging_penalty=0.2)
+    # negative quality scores (e.g. negated mechanical work)
+    replay.add(_episodic_samples([1, 2, 3, 4, 5, 6], [0] * 6, [0] * 6, [-1.0] * 3 + [-2.0] * 3, [1] * 3 + [2] * 3))
+    replay.age_step()
+    # q' = q - |q| * rate - penalty -> -1.0 - 0.1 - 0.2 = -1.3, -2.0 - 0.2 - 0.2 = -2.4
+    torch.testing.assert_close(replay._quality[0, :3], torch.full((3,), -1.3))
+    torch.testing.assert_close(replay._quality[0, 3:6], torch.full((3,), -2.4))
+    # unfilled partition 1 is untouched by aging
+    assert torch.equal(replay._quality[1], torch.zeros(6))
+
+    # age further until both old episodes drop below newer episodes' initially worse qualities (-3.0, -4.0)
+    for _ in range(12):
+        replay.age_step()
+    assert float(replay._quality[0, :6].max()) < -4.0
+
+    replay.add(_episodic_samples([10, 11, 12, 20, 21, 22], [0] * 6, [0] * 6, [-3.0] * 3 + [-4.0] * 3, [3] * 3 + [4] * 3))
+    assert sorted(replay._episode[0, :6].tolist()) == [3, 3, 3, 4, 4, 4]
+
+    # positive and zero quality also degrade monotonically; zero rate & penalty is a no-op
+    replay.add(_episodic_samples([30, 31], [1, 1], [1, 1], [2.0, 0.0], [5, 6]))
+    replay.age_step()
+    torch.testing.assert_close(replay._quality[1, :2], torch.tensor([1.6, -0.2]))
+
+    no_aging = EpisodicQualityReplayBuffer(1, 4, _specs(), quality_aging_rate=0.0, quality_aging_penalty=0.0)
+    no_aging.add(_episodic_samples([1.0, 2.0], [0, 0], [0, 0], [-3.5, -3.5], [1, 1]))
+    no_aging.age_step()
+    torch.testing.assert_close(no_aging._quality[0, :2], torch.tensor([-3.5, -3.5]))
+
+
+def test_episodic_quality_replay_balanced_sampling():
+    replay = EpisodicQualityReplayBuffer(4, 200, _specs())
+    with pytest.raises(RuntimeError, match="empty"):
+        replay.sample(4)
+    # group 0: partition 0 (100 steps, val 0..99) and partition 1 (4 steps, val 100..103)
+    # group 1: partition 3 (2 steps, val 200..201); partition 2 is empty
+    values = list(range(100)) + [100, 101, 102, 103] + [200, 201]
+    partitions = [0] * 100 + [1] * 4 + [3] * 2
+    groups = [0] * 104 + [1] * 2
+    qualities = [-1.0] * 106
+    episodes = [1] * 100 + [2] * 4 + [3] * 2
+    replay.add(_episodic_samples(values, partitions, groups, qualities, episodes))
+    batch = replay.sample(40_000, generator=torch.Generator().manual_seed(0))
+    x0 = batch["x"][:, 0]
+    p0_share = (x0 < 100.0).float().mean()
+    p1_share = ((x0 >= 100.0) & (x0 < 200.0)).float().mean()
+    p3_step0 = (x0 == 200.0).float().mean()
+    p3_step1 = (x0 == 201.0).float().mean()
+    assert torch.allclose(torch.stack([p0_share, p1_share, p3_step0, p3_step1]), torch.tensor([0.25] * 4), atol=0.02)
+
+
+def test_episodic_quality_replay_state_dict_round_trip(tmp_path):
+    replay = EpisodicQualityReplayBuffer(3, 5, _specs(), quality_aging_rate=0.05, quality_aging_penalty=0.1)
+    replay.add(_episodic_samples([1, 2, 3, 10, 11], [0, 0, 0, 2, 2], [0, 0, 0, 1, 1], [-1.0] * 3 + [-0.5] * 2, [7] * 3 + [8] * 2))
+    replay.age_step()
+    torch.save(replay.state_dict(), tmp_path / "eq_replay.pt")
+    restored = EpisodicQualityReplayBuffer(3, 5, _specs(), quality_aging_rate=0.05, quality_aging_penalty=0.1)
+    restored.load_state_dict(torch.load(tmp_path / "eq_replay.pt", weights_only=True))
+    for name in ("x", "flag"):
+        assert torch.equal(restored._buffers[name], replay._buffers[name])
+    assert torch.equal(restored._filled, replay._filled)
+    assert torch.equal(restored._group, replay._group)
+    assert torch.equal(restored._quality, replay._quality)
+    assert torch.equal(restored._episode, replay._episode)
+    b1 = replay.sample(32, generator=torch.Generator().manual_seed(42))
+    b2 = restored.sample(32, generator=torch.Generator().manual_seed(42))
+    assert torch.equal(b1["x"], b2["x"]) and torch.equal(b1["flag"], b2["flag"])
+    # mismatch fails loudly without mutating target buffer
+    with pytest.raises(ValueError):
+        EpisodicQualityReplayBuffer(3, 6, _specs()).load_state_dict(replay.state_dict())
+    fifo = FifoReplayBuffer(15, _specs())
+    with pytest.raises(KeyError):
+        restored.load_state_dict(fifo.state_dict())
+    assert len(restored) == 5  # untouched after failed load
+
+
 # -- algorithm -----------------------------------------------------------------------------------
 
 
@@ -495,3 +645,224 @@ def test_runner_exports_actor_and_planner(tmp_path):
     obs, _ = env.get_observations()
     runner.export_as_onnx(obs, str(tmp_path))
     assert {"actor.onnx", "planner.onnx", "policy_normalizer.npz"} <= set(os.listdir(tmp_path))
+
+
+def test_planner_warmup_and_init_updates_persist_across_checkpoint(tmp_path):
+    torch.manual_seed(0)
+    env = FakeContactPlannerEnv(num_envs=16)
+    opts = dict(
+        planner_warmup_iterations=2,
+        planner_init_updates=5,
+        planner_num_updates=2,
+        planner_min_samples=32,
+        planner_batch_size=32,
+        planner_accumulation_steps=2,
+    )
+    runner = _runner(env, tmp_path, **opts)
+    runner.log = lambda locs, *args, **kwargs: None
+
+    steps_per_iter = []
+    orig_step = runner.alg.planner_optimizer.step
+    count = [0]
+
+    def counting_step(*args, **kwargs):
+        count[0] += 1
+        return orig_step(*args, **kwargs)
+
+    runner.alg.planner_optimizer.step = counting_step
+    orig_update = runner.alg.update
+
+    def tracking_update(*args, **kwargs):
+        count[0] = 0
+        out = orig_update(*args, **kwargs)
+        steps_per_iter.append(count[0])
+        return out
+
+    runner.alg.update = tracking_update
+    runner.learn(num_learning_iterations=4)
+    # iter 0, 1 < warmup=2 -> 0 updates; iter 2 == warmup -> init_updates=5; iter 3 -> num_updates=2
+    assert steps_per_iter == [0, 0, 5, 2]
+    assert runner.alg._planner_initialized is True
+
+    ckpt_path = str(tmp_path / "model_4.pt")
+    saved = torch.load(ckpt_path, weights_only=True)
+    assert saved["planner_initialized"] is True
+
+    # resuming must NOT repeat planner_init_updates
+    reloaded = _runner(env, tmp_path, **opts)
+    reloaded.log = lambda locs, *args, **kwargs: None
+    reloaded.load(ckpt_path)
+    assert reloaded.alg._planner_initialized is True
+
+    resumed_steps = []
+    orig_step2 = reloaded.alg.planner_optimizer.step
+    count2 = [0]
+
+    def counting_step2(*args, **kwargs):
+        count2[0] += 1
+        return orig_step2(*args, **kwargs)
+
+    reloaded.alg.planner_optimizer.step = counting_step2
+    orig_update2 = reloaded.alg.update
+
+    def tracking_update2(*args, **kwargs):
+        count2[0] = 0
+        out = orig_update2(*args, **kwargs)
+        resumed_steps.append(count2[0])
+        return out
+
+    reloaded.alg.update = tracking_update2
+    reloaded.learn(num_learning_iterations=2)
+    assert resumed_steps == [2, 2]
+
+
+def test_ppo_bootstrap_time_outs_flag():
+    torch.manual_seed(0)
+    env = FakeContactPlannerEnv(num_envs=4)
+    obs_format = env.get_obs_format()
+    ac_true = ActorCritic(obs_format, env.num_actions, [16], [16], "elu", init_noise_std=1.0)
+    ac_false = ActorCritic(obs_format, env.num_actions, [16], [16], "elu", init_noise_std=1.0)
+    ac_false.load_state_dict(ac_true.state_dict())
+    # ensure non-zero critic output so bootstrapping changes the stored reward measurably
+    with torch.no_grad():
+        ac_true.critic[-1].bias.fill_(2.0)
+        ac_false.critic[-1].bias.fill_(2.0)
+
+    ppo_true = PPO(ac_true, gamma=0.95, bootstrap_time_outs=True)
+    ppo_false = PPO(ac_false, gamma=0.95, bootstrap_time_outs=False)
+    ppo_true.init_storage(4, 2, obs_format, env.num_actions)
+    ppo_false.init_storage(4, 2, obs_format, env.num_actions)
+
+    obs, extras = env.get_observations()
+    extra_obs = extras["observations"]
+    ppo_true.act(obs, extra_obs)
+    ppo_false.act(obs, extra_obs)
+    values = ppo_true.transition.values.clone()
+    assert torch.all(values.abs() > 0.1)
+
+    rewards = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
+    time_outs = torch.tensor([True, False, True, False])
+    dones = time_outs.float()
+    infos_t = {"observations": extra_obs, "time_outs": time_outs.clone()}
+    infos_f = {"observations": extra_obs, "time_outs": time_outs.clone()}
+    ppo_true.process_env_step(rewards, dones, infos_t, obs, extra_obs)
+    ppo_false.process_env_step(rewards, dones, infos_f, obs, extra_obs)
+
+    expected_boot = rewards + 0.95 * values * time_outs.unsqueeze(1)
+    torch.testing.assert_close(ppo_true.storage.rewards[0], expected_boot)
+    torch.testing.assert_close(ppo_false.storage.rewards[0], rewards)
+    assert not torch.allclose(ppo_true.storage.rewards[0], ppo_false.storage.rewards[0])
+
+    # ContactPlannerPPO forwards bootstrap_time_outs cleanly
+    planner_alg, _ = _algorithm(env, bootstrap_time_outs=False)
+    assert planner_alg.bootstrap_time_outs is False
+
+
+def test_ddp_context_normalizer_syncs_every_step_during_init_burst(monkeypatch):
+    torch.manual_seed(0)
+    env = FakeContactPlannerEnv(num_envs=16)
+    runner = _runner(
+        env,
+        planner_init_updates=5,
+        planner_num_updates=2,
+        planner_min_samples=16,
+        planner_batch_size=16,
+        planner_accumulation_steps=2,
+    )
+    assert runner.alg.planner.context_normalizer is not None
+
+    # Populate replay via one rollout
+    obs, extras = env.get_observations()
+    extra_obs = extras["observations"]
+    obs = runner._prepare_extra_obs(extra_obs)
+    for _ in range(4):
+        obs, extra_obs, _, _, _ = runner.rollout_step(obs, extra_obs)
+    runner.alg.compute_returns(extra_obs)
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, op=None: None)
+
+    sync_calls = [0]
+
+    def counting_sync():
+        sync_calls[0] += 1
+
+    monkeypatch.setattr(runner.alg.planner.context_normalizer, "sync_across_processes", counting_sync)
+
+    # First ready iteration runs planner_init_updates=5 -> 5 normalizer syncs (1 per optimizer step)
+    runner.alg.update(0)
+    assert sync_calls[0] == 5
+
+    # Next iteration runs planner_num_updates=2 -> 2 normalizer syncs
+    for _ in range(4):
+        obs, extra_obs, _, _, _ = runner.rollout_step(obs, extra_obs)
+    runner.alg.compute_returns(extra_obs)
+    sync_calls[0] = 0
+    runner.alg.update(1)
+    assert sync_calls[0] == 2
+
+
+def test_stage1_to_stage2_bursts_once_while_preclean_stage2_resume_preserves_iter(tmp_path):
+    torch.manual_seed(0)
+    env = FakeContactPlannerEnv(num_envs=16)
+    obs_format = env.get_obs_format()
+    stage2_opts = dict(
+        planner_init_updates=5,
+        planner_num_updates=2,
+        planner_min_samples=16,
+        planner_batch_size=16,
+        planner_accumulation_steps=2,
+    )
+
+    def _run_and_count_steps(runner, n_iters):
+        steps = []
+        orig_step = runner.alg.planner_optimizer.step
+        count = [0]
+
+        def counting_step(*args, **kwargs):
+            count[0] += 1
+            return orig_step(*args, **kwargs)
+
+        runner.alg.planner_optimizer.step = counting_step
+        orig_update = runner.alg.update
+
+        def tracking_update(*args, **kwargs):
+            count[0] = 0
+            out = orig_update(*args, **kwargs)
+            steps.append(count[0])
+            return out
+
+        runner.alg.update = tracking_update
+        runner.learn(num_learning_iterations=n_iters)
+        return steps
+
+    # 1) Stage-1 PPO checkpoint (no planner) -> Stage-2: resets iter=0 and runs planner_init_updates once
+    ac1 = ActorCritic(obs_format, env.num_actions, [32], [32], "elu", init_noise_std=1.0)
+    ppo1 = PPO(ac1, num_learning_epochs=1, num_mini_batches=2)
+    stage1_ckpt = {**ppo1.state_dict(), "iter": 4000, "infos": None}
+
+    runner_s2 = _runner(env, tmp_path / "s2", **stage2_opts)
+    runner_s2.log = lambda locs, *args, **kwargs: None
+    manipulated_s1 = ckpt_manipulator.add_missing_algorithm_state(stage1_ckpt, runner_s2.alg.state_dict())
+    assert manipulated_s1["iter"] == 0
+    assert manipulated_s1["planner_initialized"] is False
+    runner_s2.alg.load_state_dict(manipulated_s1)
+    runner_s2.current_learning_iteration = manipulated_s1["iter"]
+    assert runner_s2.alg._planner_initialized is False
+    assert _run_and_count_steps(runner_s2, 2) == [5, 2]
+
+    # 2) Pre-clean Stage-2 checkpoint (has planner_state_dict, lacks planner_initialized):
+    #    add_missing_algorithm_state must preserve iter and NOT re-run planner_init_updates
+    preclean_ckpt = {**runner_s2.alg.state_dict(), "iter": 77, "infos": None}
+    preclean_ckpt.pop("planner_initialized")
+
+    runner_resumed = _runner(env, tmp_path / "s2_resume", **stage2_opts)
+    runner_resumed.log = lambda locs, *args, **kwargs: None
+    manipulated_s2 = ckpt_manipulator.add_missing_algorithm_state(preclean_ckpt, runner_resumed.alg.state_dict())
+    assert manipulated_s2["iter"] == 77
+    assert "planner_initialized" not in manipulated_s2
+    runner_resumed.alg.load_state_dict(manipulated_s2)
+    runner_resumed.current_learning_iteration = manipulated_s2["iter"]
+    assert runner_resumed.alg._planner_initialized is True
+    assert _run_and_count_steps(runner_resumed, 2) == [2, 2]
