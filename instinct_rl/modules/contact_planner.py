@@ -192,8 +192,10 @@ class ContactPlanner(nn.Module):
         if self.training and self.context_normalizer is not None:
             self.context_normalizer.update(self.split_obs(planner_obs)[1])
         points, log_affordance, occupancy_logits = self.forward(planner_obs)
-        valid = target_valid.to(log_affordance.dtype)
-        squared_distance = (points.unsqueeze(1) - target_pos.unsqueeze(2)).square().sum(dim=-1)  # (B, Q, P)
+        valid_mask = target_valid.bool()
+        valid = valid_mask.to(log_affordance.dtype)
+        safe_target_pos = torch.where(valid_mask.unsqueeze(-1), target_pos, torch.zeros_like(target_pos))
+        squared_distance = (points.unsqueeze(1) - safe_target_pos.unsqueeze(2)).square().sum(dim=-1)  # (B, Q, P)
         soft_target = torch.softmax(-squared_distance / (2.0 * self.target_sigma**2), dim=-1)
         cross_entropy = -(soft_target * log_affordance).sum(dim=-1)
         affordance_loss = (cross_entropy * valid).sum() / valid.sum().clamp_min(1.0)
@@ -205,31 +207,35 @@ class ContactPlanner(nn.Module):
         }
         with torch.no_grad():
             top1 = self.decode(points, log_affordance, torch.full_like(occupancy_logits, 1e4), 1)[0]
-            error = (top1 - target_pos).norm(dim=-1)
+            error = (top1 - safe_target_pos).norm(dim=-1)
             occupied = torch.sigmoid(occupancy_logits) > self.occupancy_threshold
             stats = {
                 "top1_error": (error * valid).sum() / valid.sum().clamp_min(1.0),
-                "occupancy_accuracy": (occupied == target_valid.bool()).float().mean(),
+                "occupancy_accuracy": (occupied == valid_mask).float().mean(),
             }
         return losses, stats
 
     def export_as_onnx(self, planner_obs: torch.Tensor, filedir: str, filename: str = "planner.onnx") -> str:
         """Export :meth:`predict` (outputs ``positions`` (B, Q, 3) and ``occupancy`` probability (B, Q)) for a
         batch of planner observations, typically of size 1. Returns the written path."""
+        was_training = self.training
         self.eval()
-        path = os.path.join(filedir, filename)
-        with torch.no_grad():
-            exported_program = torch.onnx.export(
-                _PlannerInference(self),
-                (planner_obs,),
-                input_names=["input"],
-                output_names=["positions", "occupancy"],
-                dynamo=True,
-                opset_version=18,
-            )
-        exported_program.save(path)
-        print(f"Exported {type(self).__name__} to {path}")
-        return path
+        try:
+            path = os.path.join(filedir, filename)
+            with torch.no_grad():
+                exported_program = torch.onnx.export(
+                    _PlannerInference(self),
+                    (planner_obs,),
+                    input_names=["input"],
+                    output_names=["positions", "occupancy"],
+                    dynamo=True,
+                    opset_version=18,
+                )
+            exported_program.save(path)
+            print(f"Exported {type(self).__name__} to {path}")
+            return path
+        finally:
+            self.train(was_training)
 
 
 class _PlannerInference(nn.Module):

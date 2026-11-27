@@ -382,7 +382,9 @@ class PlannerAlgoMixin:
         b_ref = batch_size - b_goal
         ref_b = self.planner_replay.sample(b_ref)
         goal_b = self.planner_goal_replay.sample(b_goal)
-        return {k: torch.cat([ref_b[k], goal_b[k]], dim=0) for k in ref_b}
+        combined = {k: torch.cat([ref_b[k], goal_b[k]], dim=0) for k in ref_b}
+        perm = torch.randperm(batch_size, device=next(iter(combined.values())).device)
+        return {k: v[perm] for k, v in combined.items()}
 
     def update(self, *args, **kwargs):
         mean_losses, average_stats = super().update(*args, **kwargs)

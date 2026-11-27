@@ -866,3 +866,124 @@ def test_stage1_to_stage2_bursts_once_while_preclean_stage2_resume_preserves_ite
     runner_resumed.current_learning_iteration = manipulated_s2["iter"]
     assert runner_resumed.alg._planner_initialized is True
     assert _run_and_count_steps(runner_resumed, 2) == [2, 2]
+
+
+@pytest.mark.parametrize("cls", [AttentionContactPlanner, MlpContactPlanner])
+def test_compute_loss_sanitizes_nan_in_invalid_target_pos(cls):
+    torch.manual_seed(0)
+    env = FakeContactPlannerEnv(num_envs=8)
+    planner = _planner(cls, env)
+    obs = env.get_observations()[1]["observations"]["planner"]
+    target_pos, valid = env.labels(env.points_z, env.proprio)
+    valid = valid.clone()
+    valid[:, 0] = True
+    valid[:, 1] = False
+
+    finite_targets = target_pos.clone()
+    finite_targets[:, 1] = 0.0
+    planner.eval()
+    ref_losses, ref_stats = planner.compute_loss(obs, finite_targets, valid)
+
+    nan_targets = target_pos.clone()
+    nan_targets[:4, 1] = float("nan")
+    nan_targets[4:, 1] = float("inf")
+    nan_losses, nan_stats = planner.compute_loss(obs, nan_targets, valid)
+
+    for k in ("affordance_loss", "occupancy_loss", "loss"):
+        assert torch.isfinite(nan_losses[k])
+        torch.testing.assert_close(nan_losses[k], ref_losses[k])
+    for k in ("top1_error", "occupancy_accuracy"):
+        assert torch.isfinite(nan_stats[k])
+        torch.testing.assert_close(nan_stats[k], ref_stats[k])
+
+    planner.zero_grad()
+    nan_losses["loss"].backward()
+    for p in planner.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+
+def test_ame2_image_encoder_sanitizes_nan_and_inf_depth():
+    from instinct_rl.modules.ame2 import AME2ImageEncoder
+
+    torch.manual_seed(0)
+    segments = OrderedDict({"proprio": (6,), "depth": (1, 5, 6)})
+    enc = AME2ImageEncoder(
+        segments,
+        ["proprio", "depth"],
+        "depth",
+        num_heads=4,
+        local_dim=8,
+        global_dim=8,
+        prop_dim=8,
+        hidden_size=16,
+    )
+    x_clean = torch.randn(4, 6 + 30)
+    x_dirty = x_clean.clone()
+    x_dirty[0, 6] = float("nan")
+    x_dirty[1, 7] = float("inf")
+    x_dirty[2, 8] = float("-inf")
+    x_zeroed = x_clean.clone()
+    x_zeroed[0, 6] = 0.0
+    x_zeroed[1, 7] = 0.0
+    x_zeroed[2, 8] = 0.0
+
+    out_dirty = enc(x_dirty)
+    out_zeroed = enc(x_zeroed)
+    assert torch.isfinite(out_dirty).all()
+    torch.testing.assert_close(out_dirty, out_zeroed)
+
+    out_dirty.sum().backward()
+    for p in enc.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+
+def test_eval_mode_sets_planner_eval_and_export_restores_training_and_moves_extra_obs(tmp_path, monkeypatch):
+    env = FakeContactPlannerEnv(num_envs=1)
+    runner = _runner(env)
+
+    # eval_mode() switches both actor_critic and planner to eval mode
+    runner.train_mode()
+    runner.alg.planner.train()
+    assert runner.alg.planner.training is True
+    runner.eval_mode()
+    assert runner.alg.actor_critic.training is False
+    assert runner.alg.planner.training is False
+
+    # ContactPlanner.export_as_onnx restores training mode on normal return AND on exception
+    planner = runner.alg.planner
+    obs_planner = env.get_observations()[1]["observations"]["planner"]
+    planner.train()
+    planner.export_as_onnx(obs_planner, str(tmp_path))
+    assert planner.training is True
+
+    def failing_export(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(torch.onnx, "export", failing_export)
+    planner.train()
+    with pytest.raises(RuntimeError, match="boom"):
+        planner.export_as_onnx(obs_planner, str(tmp_path))
+    assert planner.training is True
+
+    # OnPolicyRunner.export_as_onnx moves extra_obs tensors to self.device before calling alg.export_as_onnx
+    seen = {}
+
+    def spy_export(obs_in, extra_obs_in, export_dir):
+        seen["extra_obs"] = extra_obs_in
+
+    moved_devices = []
+    orig_to = torch.Tensor.to
+
+    def recording_to(self_t, *args, **kwargs):
+        if args and isinstance(args[0], (str, torch.device)):
+            moved_devices.append(str(args[0]))
+        return orig_to(self_t, *args, **kwargs)
+
+    monkeypatch.setattr(runner.alg, "export_as_onnx", spy_export)
+    monkeypatch.setattr(torch.Tensor, "to", recording_to)
+    obs, _ = env.get_observations()
+    runner.export_as_onnx(obs, str(tmp_path))
+    assert "planner" in seen["extra_obs"]
+    assert "cpu" in moved_devices

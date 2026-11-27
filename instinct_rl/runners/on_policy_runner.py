@@ -573,7 +573,11 @@ class OnPolicyRunner:
         if hasattr(self.alg, "export_as_onnx"):
             # an algorithm with networks besides the actor (e.g. a planner) exports them all
             _, extras = self.env.get_observations()
-            self.alg.export_as_onnx(obs, extras["observations"], export_model_dir)
+            extra_obs = {
+                k: v.to(self.device) if isinstance(v, torch.Tensor) else v
+                for k, v in extras["observations"].items()
+            }
+            self.alg.export_as_onnx(obs, extra_obs, export_model_dir)
         else:
             self.alg.actor_critic.export_as_onnx(obs, export_model_dir)
 
@@ -636,5 +640,7 @@ class OnPolicyRunner:
     def eval_mode(self):
         """Change all related models into evaluation mode (for dropout for example)"""
         self.alg.actor_critic.eval()
+        if getattr(self.alg, "planner", None) is not None:
+            self.alg.planner.eval()
         for normalizer in self.normalizers.values():
             normalizer.eval()

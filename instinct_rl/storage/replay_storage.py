@@ -561,6 +561,7 @@ class PartitionedReplayBuffer:
             raise ValueError(f"partition ids must be in [0, {self.num_partitions})")
         if self.eviction == "quality":
             quality = samples["quality"].to(device=self.device, dtype=torch.float32)
+            quality = torch.where(torch.isfinite(quality), quality, quality.new_tensor(-float("inf")))
             values = {
                 name: samples[name].to(device=self.device, dtype=buffer.dtype) for name, buffer in self._buffers.items()
             }
@@ -570,6 +571,7 @@ class PartitionedReplayBuffer:
                 n_old = int(self._filled[p_val].item())
                 n_new = int(p_mask.sum().item())
                 q_all = torch.cat([self._quality[p_val, :n_old], quality[p_mask]], dim=0)
+                q_all = torch.where(torch.isfinite(q_all), q_all, q_all.new_tensor(-float("inf")))
                 keep_n = min(n_old + n_new, self.capacity_per_partition)
                 top_q, top_idx = torch.topk(q_all, k=keep_n, largest=True, sorted=False)
                 self._quality[p_val, :keep_n] = top_q
@@ -639,8 +641,16 @@ class PartitionedReplayBuffer:
             buffer.copy_(saved.to(dtype=buffer.dtype, device=buffer.device))
         for key in ("cursor", "filled", "group"):
             getattr(self, f"_{key}").copy_(state[key].to(self.device))
-        if self._quality is not None and "quality" in state:
-            self._quality.copy_(state["quality"].to(dtype=self._quality.dtype, device=self.device))
+        if self._quality is not None:
+            if "quality" in state:
+                saved_q = state["quality"].to(dtype=self._quality.dtype, device=self.device)
+                if saved_q.shape != self._quality.shape:
+                    raise ValueError(
+                        f"replay 'quality' shape mismatch: {tuple(saved_q.shape)} vs {tuple(self._quality.shape)}"
+                    )
+                self._quality.copy_(torch.where(torch.isfinite(saved_q), saved_q, saved_q.new_tensor(-float("inf"))))
+            else:
+                self._quality.fill_(-float("inf"))
 
     def __repr__(self) -> str:
         return (

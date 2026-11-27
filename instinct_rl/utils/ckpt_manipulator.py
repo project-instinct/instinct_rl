@@ -235,8 +235,9 @@ def add_goal_critic(source_state_dict: dict, algo_state_dict: dict):
     """Transition a single-critic Stage-2 checkpoint into a two-critic Stage-3 checkpoint.
 
     Renames ``critic.*`` weights in ``model_state_dict`` to ``critics.0.*``, takes the fresh ``critics.1.*`` weights
-    and fresh optimizer state from ``algo_state_dict``, preserves planner/actor/normalizer weights, and resets ``iter``
-    to 0. If ``model_state_dict`` already has ``critics.0.`` keys (resuming Stage 3), returns unchanged.
+    and fresh optimizer state from ``algo_state_dict``, preserves planner/actor/normalizer weights, resets ``iter``
+    and ``planner_replay_samples_total`` to 0 so a Stage-2 replay sidecar is not loaded into Stage 3. If
+    ``model_state_dict`` already has ``critics.0.`` keys (resuming Stage 3), returns unchanged.
     """
     src_model = source_state_dict.get("model_state_dict", {})
     if any(k.startswith("critics.0.") for k in src_model):
@@ -254,6 +255,8 @@ def add_goal_critic(source_state_dict: dict, algo_state_dict: dict):
     for k in algo_state_dict:
         if k not in new_state_dict:
             new_state_dict[k] = algo_state_dict[k]
+    if "planner_replay_samples_total" in new_state_dict:
+        new_state_dict["planner_replay_samples_total"] = 0
     new_state_dict["iter"] = 0
     print("\033[1;36m Renamed critic.* -> critics.0.*, initialized critics.1.* and optimizer; iter reset to 0 \033[0m")
     return new_state_dict

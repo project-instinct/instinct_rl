@@ -117,6 +117,7 @@ class AME2ImageEncoder(nn.Module):
         flat_input = flat_input.reshape(-1, flat_input.shape[-1])
         batch = flat_input.shape[0]
         image = flat_input[:, self.image_slice].reshape(batch, *self.image_shape)
+        image = torch.nan_to_num(image, nan=0.0, posinf=0.0, neginf=0.0)
         prop = torch.cat([flat_input[:, s] for s in self.prop_slices], dim=-1)
 
         pixels = image.flatten(2).transpose(1, 2)  # (B, H * W, C)

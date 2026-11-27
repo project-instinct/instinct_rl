@@ -699,3 +699,316 @@ def test_every_checkpoint_mode_gracefully_handles_stage2_to_stage3_mismatch(tmp_
     assert "'ref'" in out2 and "'goal'" in out2 and "does not fit" in out2
     assert len(large.alg.planner_replay) == 0 and large.alg.planner_replay.partition_capacity == 32
     assert len(large.alg.planner_goal_replay) == 0 and large.alg.planner_goal_replay.partition_capacity == 32
+
+
+def test_masked_ppo_entropy_kl_mixing_weights_and_unmasked_warmup():
+    torch.manual_seed(0)
+    env = FakeStage3Env(num_envs=16)
+    obs_format = env.get_obs_format()
+    ac = ActorCritic(
+        obs_format,
+        env.num_actions,
+        actor_hidden_dims=[16],
+        critic_hidden_dims=[16],
+        activation="elu",
+        num_rewards=2,
+        critic_obs_groups=["critic", "critic_goal"],
+    )
+    ppo = PPO(
+        ac,
+        num_learning_epochs=1,
+        num_mini_batches=1,
+        learning_rate=1e-3,
+        entropy_coef=0.1,
+        schedule="adaptive",
+        desired_kl=0.01,
+        value_mask_group="env_type",
+        critic_learning_rates=[None, 5e-4],
+        critic_warmup_iterations=[0, 3],
+        critic_value_clipping=[True, True],
+        advantage_mixing_weights=[1.0, 2.5],
+    )
+    ppo.init_storage(env.num_envs, 4, obs_format, env.num_actions, num_rewards=2)
+    obs, extras = env.get_observations()
+    for _ in range(4):
+        actions = ppo.act(obs, extras["observations"])
+        obs, rewards, dones, step_extras = env.step(actions)
+        ppo.process_env_step(rewards, dones, step_extras, obs, step_extras["observations"])
+        extras = step_extras
+    ppo.compute_returns(extras["observations"])
+
+    # 1) All envs inactive/warming-up (only col 1 masked on, iter 0 < warmup 3):
+    #    entropy loss == 0, std & actor weights unchanged, adaptive LR unchanged even if inactive KL is huge.
+    ppo.storage.value_masks.zero_()
+    ppo.storage.value_masks[..., 1] = 1.0
+    ppo.storage.mu.add_(50.0)  # would produce huge KL if ungated
+    std_before = ac.std.detach().clone()
+    actor_before = [p.detach().clone() for p in ac.actor.parameters()]
+    lr_before = ppo.learning_rate
+    losses, _ = ppo.update(0)
+    assert float(losses["entropy"]) == 0.0
+    assert float(losses["surrogate_loss"]) == 0.0
+    assert torch.equal(ac.std.detach(), std_before)
+    for b, a in zip(actor_before, ac.actor.parameters()):
+        assert torch.equal(b, a.detach())
+    assert ppo.learning_rate == pytest.approx(lr_before)
+
+    # 2) Half active (col 0), half warming-up (col 1): huge KL on inactive envs must NOT distort adaptive LR
+    obs, extras = env.get_observations()
+    for _ in range(4):
+        actions = ppo.act(obs, extras["observations"])
+        obs, rewards, dones, step_extras = env.step(actions)
+        ppo.process_env_step(rewards, dones, step_extras, obs, step_extras["observations"])
+        extras = step_extras
+    ppo.compute_returns(extras["observations"])
+    # Make col 1 envs (second half) have massive KL while col 0 envs (first half) have KL ~= desired_kl (0.01)
+    with torch.no_grad():
+        ppo.storage.mu[:, env.num_envs // 2 :].add_(100.0)
+        # For active envs: delta_mu so per-sample KL = 0.5 * sum(delta^2 / sigma^2) ~= 0.01 (inside [0.005, 0.02])
+        delta = (2.0 * 0.01 / env.num_actions) ** 0.5 * ppo.storage.sigma[:, : env.num_envs // 2]
+        ppo.storage.mu[:, : env.num_envs // 2].add_(delta)
+    ppo.learning_rate = 1e-3
+    ppo.update(1)  # col 1 still warming up; active KL ~= 0.01 stays in deadband -> LR must not drop
+    assert ppo.learning_rate == pytest.approx(1e-3)
+
+    # 3) advantage_mixing_weights respected in masked branch (after warmup, iter 5 >= 3)
+    ppo.current_learning_iteration = 5
+    mb = next(ppo.storage.mini_batch_generator(1, 1))
+    # Force non-unit ratio and only col 1 active so surrogate_loss scales linearly with weight[1]
+    mb_col1 = mb._replace(
+        value_masks=torch.tensor([0.0, 1.0]).expand_as(mb.value_masks),
+        advantages=torch.ones_like(mb.advantages),
+        old_actions_log_prob=mb.old_actions_log_prob - 0.1,
+    )
+    ppo.advantage_mixing_weights = torch.tensor([1.0, 1.0])
+    l1, _, _ = ppo.compute_losses(mb_col1)
+    ppo.advantage_mixing_weights = torch.tensor([1.0, 2.5])
+    l2, _, _ = ppo.compute_losses(mb_col1)
+    assert float(l2["surrogate_loss"]) == pytest.approx(2.5 * float(l1["surrogate_loss"]), rel=1e-5)
+
+    # 4) critic_warmup_iterations applied even when value_masks is None
+    ac_nomask = ActorCritic(
+        obs_format,
+        env.num_actions,
+        actor_hidden_dims=[16],
+        critic_hidden_dims=[16],
+        activation="elu",
+        num_rewards=2,
+        critic_obs_groups=["critic", "critic_goal"],
+    )
+    ppo_nomask = PPO(
+        ac_nomask,
+        num_learning_epochs=1,
+        num_mini_batches=1,
+        learning_rate=1e-3,
+        entropy_coef=0.1,
+        schedule="adaptive",
+        desired_kl=0.01,
+        value_mask_group=None,
+        critic_warmup_iterations=[0, 3],
+    )
+    ppo_nomask.init_storage(env.num_envs, 2, obs_format, env.num_actions, num_rewards=2)
+    obs, extras = env.get_observations()
+    for _ in range(2):
+        actions = ppo_nomask.act(obs, extras["observations"])
+        obs, rewards, dones, step_extras = env.step(actions)
+        ppo_nomask.process_env_step(rewards, dones, step_extras, obs, step_extras["observations"])
+        extras = step_extras
+    ppo_nomask.compute_returns(extras["observations"])
+    mb_nm = next(ppo_nomask.storage.mini_batch_generator(1, 1))
+    assert mb_nm.value_masks is None
+    only_c1_adv = torch.zeros_like(mb_nm.advantages)
+    only_c1_adv[..., 1] = 1.0
+    mb_nm = mb_nm._replace(advantages=only_c1_adv)
+    ppo_nomask.current_learning_iteration = 0
+    loss_warm, _, _ = ppo_nomask.compute_losses(mb_nm)
+    assert float(loss_warm["surrogate_loss"]) == 0.0
+    ppo_nomask.current_learning_iteration = 3
+    loss_post, _, _ = ppo_nomask.compute_losses(mb_nm)
+    assert abs(float(loss_post["surrogate_loss"])) > 0.1
+
+    # All critics warming up without value_masks: entropy & LR gated, critic still updates
+    ppo_all_warm = PPO(
+        ac_nomask,
+        num_learning_epochs=1,
+        num_mini_batches=1,
+        learning_rate=1e-3,
+        entropy_coef=0.1,
+        schedule="adaptive",
+        desired_kl=0.01,
+        value_mask_group=None,
+        critic_warmup_iterations=[3, 3],
+    )
+    ppo_all_warm.storage = ppo_nomask.storage
+    ppo_all_warm.storage.mu.add_(50.0)
+    std_b = ac_nomask.std.detach().clone()
+    critic_b = [p.detach().clone() for p in ac_nomask.critics.parameters()]
+    losses_aw, _ = ppo_all_warm.update(0)
+    assert float(losses_aw["entropy"]) == 0.0
+    assert float(losses_aw["surrogate_loss"]) == 0.0
+    assert torch.equal(ac_nomask.std.detach(), std_b)
+    assert ppo_all_warm.learning_rate == pytest.approx(1e-3)
+    assert any(not torch.equal(b, a.detach()) for b, a in zip(critic_b, ac_nomask.critics.parameters()))
+
+
+def test_sample_planner_batch_shuffles_ref_and_goal():
+    torch.manual_seed(0)
+    env = FakeStage3Env(num_envs=16)
+    runner = _stage3_runner(env, planner_batch_size=64, planner_accumulation_steps=4)
+    alg = runner.alg
+    obs_dim = alg.planner_replay.specs["planner_obs"].shape[0]
+    nb = alg.planner_replay.specs["target_pos"].shape[0]
+
+    # Ref buffer has obs=0, target_pos=0, target_valid=False; goal buffer has obs=1, target_pos=1, target_valid=True
+    n = 32
+    alg.planner_replay.add(
+        {
+            "planner_obs": torch.zeros(n, obs_dim),
+            "target_pos": torch.zeros(n, nb, 3),
+            "target_valid": torch.zeros(n, nb, dtype=torch.bool),
+            "partition": torch.arange(n) % 4,
+            "group": (torch.arange(n) % 4) // 2,
+        }
+    )
+    alg.planner_goal_replay.add(
+        {
+            "planner_obs": torch.ones(n, obs_dim),
+            "target_pos": torch.ones(n, nb, 3),
+            "target_valid": torch.ones(n, nb, dtype=torch.bool),
+            "partition": torch.arange(n) % 4,
+            "group": (torch.arange(n) % 4) // 2,
+            "quality": torch.full((n,), -1.0),
+        }
+    )
+    batch = alg._sample_planner_batch(64)
+    is_goal = batch["planner_obs"][:, 0] > 0.5
+    assert int(is_goal.sum()) == 32
+    # Must be shuffled rather than [ref*32, goal*32]
+    assert not torch.equal(is_goal, torch.cat([torch.zeros(32, dtype=torch.bool), torch.ones(32, dtype=torch.bool)]))
+    # Row alignment preserved across all keys
+    assert torch.equal(batch["target_pos"][:, 0, 0] > 0.5, is_goal)
+    assert torch.equal(batch["target_valid"][:, 0], is_goal)
+
+
+def test_r4_partitioned_replay_quality_nan_sanitization_and_missing_quality_load():
+    specs = {"x": TensorSpec((2,), torch.float32)}
+    buf = PartitionedReplayBuffer(num_partitions=2, capacity_per_partition=3, specs=specs, eviction="quality")
+    buf.add(
+        {
+            "x": torch.tensor([[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]),
+            "partition": torch.tensor([0, 0, 0]),
+            "group": torch.tensor([0, 0, 0]),
+            "quality": torch.tensor([-3.0, -1.0, -2.0]),
+        }
+    )
+    # NaN / +Inf / -Inf qualities must NOT evict finite-quality samples
+    buf.add(
+        {
+            "x": torch.tensor([[91.0, 0.0], [92.0, 0.0], [93.0, 0.0]]),
+            "partition": torch.tensor([0, 0, 0]),
+            "group": torch.tensor([0, 0, 0]),
+            "quality": torch.tensor([float("nan"), float("inf"), float("-inf")]),
+        }
+    )
+    assert set(buf._buffers["x"][0, :, 0].tolist()) == {1.0, 2.0, 3.0}
+    assert torch.isfinite(buf._quality[0]).all()
+
+    # In an empty partition, a NaN sample gets -inf quality (never NaN) and is evicted by finite samples
+    buf.add(
+        {
+            "x": torch.tensor([[99.0, 0.0]]),
+            "partition": torch.tensor([1]),
+            "group": torch.tensor([1]),
+            "quality": torch.tensor([float("nan")]),
+        }
+    )
+    assert not torch.isnan(buf._quality[1]).any()
+    buf.add(
+        {
+            "x": torch.tensor([[10.0, 0.0], [20.0, 0.0], [30.0, 0.0]]),
+            "partition": torch.tensor([1, 1, 1]),
+            "group": torch.tensor([1, 1, 1]),
+            "quality": torch.tensor([-100.0, -200.0, -300.0]),
+        }
+    )
+    assert set(buf._buffers["x"][1, :, 0].tolist()) == {10.0, 20.0, 30.0}
+
+    # Loading a FIFO state_dict (missing "quality") into a quality buffer must not crash and must reset _quality to -inf
+    fifo = PartitionedReplayBuffer(num_partitions=2, capacity_per_partition=3, specs=specs, eviction="fifo")
+    fifo.add(
+        {
+            "x": torch.tensor([[7.0, 0.0]]),
+            "partition": torch.tensor([0]),
+            "group": torch.tensor([0]),
+        }
+    )
+    fifo_state = fifo.state_dict()
+    assert "quality" not in fifo_state
+    buf.load_state_dict(fifo_state)
+    assert torch.all(buf._quality == -float("inf"))
+    assert len(buf) == 1
+
+    # Loading a state_dict with NaN quality sanitizes it to -inf
+    bad_state = buf.state_dict()
+    bad_state["quality"] = bad_state["quality"].clone()
+    bad_state["quality"][0, 0] = float("nan")
+    buf.load_state_dict(bad_state)
+    assert not torch.isnan(buf._quality).any()
+
+
+def test_r6_add_goal_critic_resets_planner_replay_samples_total_and_skips_stage2_sidecar(tmp_path):
+    torch.manual_seed(0)
+    env2 = FakeContactPlannerEnv(num_envs=16)
+    stage2_cfg = {
+        "policy": {
+            "class_name": "ActorCritic",
+            "actor_hidden_dims": [32],
+            "critic_hidden_dims": [32],
+            "activation": "elu",
+            "init_noise_std": 1.0,
+        },
+        "algorithm": {
+            "class_name": "ContactPlannerPPO",
+            "num_learning_epochs": 1,
+            "num_mini_batches": 2,
+            "planner_class_name": "MlpContactPlanner",
+            "planner_kwargs": {**PLANNER_INPUTS, **SMALL_MLP, "num_bodies": env2.NUM_BODIES},
+            "planner_batch_size": 16,
+            "planner_accumulation_steps": 2,
+            "planner_min_samples": 16,
+            "planner_replay_capacity": 64,
+            "planner_replay_checkpoint": "latest",
+        },
+        "normalizers": {"policy": {"class_name": "EmpiricalNormalization"}},
+        "num_steps_per_env": 4,
+        "save_interval": 1000,
+        "log_interval": 1000,
+    }
+    runner2 = OnPolicyRunner(env2, stage2_cfg, log_dir=str(tmp_path), device="cpu")
+    runner2.log = lambda locs, *args, **kwargs: None
+    runner2.learn(num_learning_iterations=1)
+    ckpt_path = str(tmp_path / "model_1.pt")
+    assert runner2.alg._planner_samples_total > 0
+    assert os.path.exists(tmp_path / runner2.alg.REPLAY_FILE)
+
+    # Load Stage-2 checkpoint via add_goal_critic into Stage-3 runner
+    env3 = FakeStage3Env(num_envs=16)
+    runner3 = _stage3_runner(env3, tmp_path / "stage3", planner_replay_checkpoint="latest")
+    runner3.cfg["ckpt_manipulator"] = "add_goal_critic"
+    manipulated = ckpt_manipulator.add_goal_critic(
+        torch.load(ckpt_path, weights_only=True), runner3.alg.state_dict()
+    )
+    assert manipulated["planner_replay_samples_total"] == 0
+    assert manipulated["iter"] == 0
+
+    runner3.load(ckpt_path)
+    assert runner3.alg._planner_samples_total == 0
+    assert len(runner3.alg.planner_replay) == 0
+    assert len(runner3.alg.planner_goal_replay) == 0
+
+    # Resuming Stage-3 checkpoint keeps planner_replay_samples_total unchanged
+    runner3.alg._planner_samples_total = 777
+    stage3_state = {**runner3.alg.state_dict(), "iter": 50, "infos": None}
+    resumed = ckpt_manipulator.add_goal_critic(stage3_state, runner3.alg.state_dict())
+    assert resumed["planner_replay_samples_total"] == 777
+    assert resumed["iter"] == 50

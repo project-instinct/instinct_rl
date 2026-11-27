@@ -307,6 +307,28 @@ class PPO:
         except:
             entropy_batch = None
 
+        num_c = minibatch.advantages.shape[-1]
+        actor_col = torch.ones(num_c, device=minibatch.advantages.device, dtype=minibatch.advantages.dtype)
+        if self.critic_warmup_iterations is not None:
+            for i, w in enumerate(self.critic_warmup_iterations):
+                if self.current_learning_iteration < w:
+                    actor_col[i] = 0.0
+
+        if minibatch.value_masks is not None:
+            actor_mask = minibatch.value_masks * actor_col
+            active = (actor_mask.sum(dim=-1) > 0).to(minibatch.advantages.dtype)
+        else:
+            actor_mask = None
+            active = (
+                torch.zeros(
+                    minibatch.advantages.shape[:-1],
+                    device=minibatch.advantages.device,
+                    dtype=minibatch.advantages.dtype,
+                )
+                if actor_col.sum() == 0
+                else None
+            )
+
         # KL
         if self.desired_kl != None and self.schedule == "adaptive":
             with torch.inference_mode():
@@ -317,11 +339,18 @@ class PPO:
                     - 0.5,
                     axis=-1,
                 )
-                kl_mean = torch.mean(kl)
-
-                if dist.is_initialized():
-                    dist.all_reduce(kl_mean, op=dist.ReduceOp.SUM)
-                    kl_mean /= dist.get_world_size()
+                if active is not None:
+                    kl_sum = (kl * active).sum()
+                    active_total = active.sum()
+                    if dist.is_initialized():
+                        dist.all_reduce(kl_sum, op=dist.ReduceOp.SUM)
+                        dist.all_reduce(active_total, op=dist.ReduceOp.SUM)
+                    kl_mean = kl_sum / active_total.clamp_min(1.0)
+                else:
+                    kl_mean = torch.mean(kl)
+                    if dist.is_initialized():
+                        dist.all_reduce(kl_mean, op=dist.ReduceOp.SUM)
+                        kl_mean /= dist.get_world_size()
 
                 if kl_mean > self.desired_kl * 2.0:
                     self.learning_rate = max(1e-5, self.learning_rate / 1.5)
@@ -340,24 +369,19 @@ class PPO:
 
         # Surrogate loss
         ratio = torch.exp(actions_log_prob_batch - torch.squeeze(minibatch.old_actions_log_prob))
-        if minibatch.value_masks is not None:
-            v_mask = minibatch.value_masks
-            actor_col = torch.ones(v_mask.shape[-1], device=v_mask.device, dtype=v_mask.dtype)
-            if self.critic_warmup_iterations is not None:
-                for i, w in enumerate(self.critic_warmup_iterations):
-                    if self.current_learning_iteration < w:
-                        actor_col[i] = 0.0
-            actor_mask = v_mask * actor_col
-            mixed_advantages = (minibatch.advantages * actor_mask).sum(dim=-1)
+        if actor_mask is not None:
+            mixed_advantages = (minibatch.advantages * self.advantage_mixing_weights * actor_mask).sum(dim=-1)
             surrogate = -mixed_advantages * ratio
             surrogate_clipped = -mixed_advantages * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
-            active = (actor_mask.sum(dim=-1) > 0).to(surrogate.dtype)
             surrogate_loss = (torch.max(surrogate, surrogate_clipped) * active).sum() / active.sum().clamp_min(1.0)
         else:
-            mixed_advantages = torch.mean(minibatch.advantages * self.advantage_mixing_weights, dim=-1)
+            mixed_advantages = torch.mean(minibatch.advantages * self.advantage_mixing_weights * actor_col, dim=-1)
             surrogate = -mixed_advantages * ratio
             surrogate_clipped = -mixed_advantages * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
-            surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+            if active is not None:
+                surrogate_loss = (torch.max(surrogate, surrogate_clipped) * active).sum() / active.sum().clamp_min(1.0)
+            else:
+                surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
 
         # Value function loss
         if self.use_clipped_value_loss:
@@ -406,7 +430,10 @@ class PPO:
             value_loss=value_loss.mean(),
         )
         if entropy_batch is not None:
-            return_["entropy"] = -entropy_batch.mean()
+            if active is not None:
+                return_["entropy"] = -(entropy_batch * active).sum() / active.sum().clamp_min(1.0)
+            else:
+                return_["entropy"] = -entropy_batch.mean()
 
         inter_vars = dict(
             ratio=ratio,
